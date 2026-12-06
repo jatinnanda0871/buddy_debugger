@@ -1,18 +1,20 @@
 """MCP stdio server exposing the GDB and VS Code debugger tool surfaces.
 
 This is a thin adapter: it declares the tool schemas and routes calls to
-`gdb_mcp.tools.Debugger` (standalone GDB) and `gdb_mcp.vscode_bridge`
+`buddy_debugger.tools.Debugger` (standalone GDB) and `buddy_debugger.vscode_bridge`
 (the live VS Code session).
 
-The surface is 7 dispatcher tools (4 `gdb_*`, 3 `vsc_*`), not one tool per
-operation: each takes an `operation` enum plus that operation's own fields.
+The surface is 8 dispatcher tools -- the same four groups on each backend,
+`{gdb,vsc}_{session,exec,breakpoint,inspect}` -- not one tool per operation:
+each takes an `operation` enum plus that operation's own fields.
 `allOf`/`if`/`then` branches on `operation` still enforce per-operation
 `required` fields the same way separate tools would -- see `_dispatch_tool`.
 Grouped by what the operations *do* (session lifecycle, execution control,
 breakpoint management, read-only inspection), not forced together just to
 hit a lower number: those four are different enough in shape and intent that
 cramming them into fewer tools would make both the code and the model's job
-harder, not easier.
+harder, not easier. Where both backends share an operation they share its
+name and field names too (`step`, `finish`, `program_output`, `address`, ...).
 """
 
 from __future__ import annotations
@@ -35,9 +37,9 @@ from .vscode_bridge import BridgeError, VSCodeDebugger
 # -- configuration (environment variables this server reads) ------------------
 
 ENV_GDB_PATH = "GDB_PATH"  #: gdb binary path/name. Default: "gdb" (must be on PATH).
-ENV_WORKSPACE = "GDB_MCP_WORKSPACE"  #: Prefer the vsc bridge whose workspace matches this path. Default: none.
-ENV_VSCODE_HEX = "GDB_MCP_VSCODE_HEX"  #: "0" leaves vsc_* sessions in decimal. Default: hex, matching gdb_*.
-ENV_TOOLS = "GDB_MCP_TOOLS"  #: "gdb" | "vscode" | "all" -- which tool families to expose. Default: "all".
+ENV_WORKSPACE = "BUDDY_DEBUGGER_WORKSPACE"  #: Prefer the vsc bridge whose workspace matches this path. Default: none.
+ENV_VSCODE_HEX = "BUDDY_DEBUGGER_VSCODE_HEX"  #: "0" leaves vsc_* sessions in decimal. Default: hex, matching gdb_*.
+ENV_TOOLS = "BUDDY_DEBUGGER_TOOLS"  #: "gdb" | "vscode" | "all" -- which tool families to expose. Default: "all".
 
 # -- schema-dispatch machinery --------------------------------------------------
 
@@ -639,18 +641,17 @@ async def _dispatch_vsc_session(
 # -- vsc_exec -----------------------------------------------------------------------
 
 #: Forwarded straight to VSCodeDebugger.resume(), which validates the kind itself.
-_VSC_RESUME_OPS = ("continue", "next", "step", "stepIn", "stepOut", "finish", "pause")
+#: Named like gdb_exec's operations; resume() maps them onto DAP requests.
+_VSC_RESUME_OPS = ("continue", "next", "step", "finish", "pause")
 
 VSC_EXEC_OPS: dict[str, dict[str, Any]] = {
     **{
         op: {
             "description": {
                 "continue": "Resume the program and wait for the next stop.",
-                "next": "Step over (the DAP 'next' request).",
-                "step": "Step into (the DAP 'stepIn' request).",
-                "stepIn": "Step into.",
-                "stepOut": "Step out of the current frame (finish).",
-                "finish": "Step out of the current frame (same as stepOut).",
+                "next": "Single-step over calls (the DAP 'next' request).",
+                "step": "Single-step into calls (the DAP 'stepIn' request).",
+                "finish": "Run until the current frame returns (the DAP 'stepOut' request).",
                 "pause": "Halt a running program so you can inspect it.",
             }[op],
             "properties": {
@@ -711,32 +712,7 @@ VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
         },
         "required": ["expression"],
     },
-    "breakpoints": {
-        "description": "List the breakpoints currently set in VS Code.",
-        "properties": {},
-        "required": [],
-    },
-    "set_breakpoints": {
-        "description": "Add or remove breakpoints in VS Code's UI, so the user sees them in the editor. Each entry is {file, line} or {functionName}, with an optional condition.",
-        "properties": {
-            "breakpoints": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "file": {"type": "string"},
-                        "line": {"type": "integer"},
-                        "functionName": {"type": "string"},
-                        "condition": {"type": "string"},
-                        "hitCondition": {"type": "string"},
-                    },
-                },
-            },
-            "action": {"type": "string", "enum": ["add", "remove", "clear"], "default": "add"},
-        },
-        "required": ["breakpoints"],
-    },
-    "output": {
+    "program_output": {
         "description": (
             "Drain stdout/stderr the debugged program has produced. Output is "
             "delivered once: stop and step results already include whatever was "
@@ -748,10 +724,10 @@ VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
     "disassemble": {
         "description": "Disassemble at an address reference from operation=backtrace's `pc`.",
         "properties": {
-            "memory_reference": {"type": "string"},
+            "address": {"type": "string", "description": "A `pc` from operation=backtrace."},
             "instruction_count": {"type": "integer", "default": 20},
         },
-        "required": ["memory_reference"],
+        "required": ["address"],
     },
     "memory": {
         "description": (
@@ -760,7 +736,7 @@ VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
             "word_size: 4 = word, 8 = giant word."
         ),
         "properties": {
-            "memory_reference": {
+            "address": {
                 "type": "string",
                 "description": "Hex address, a `pc` from operation=backtrace, or an expression.",
             },
@@ -773,7 +749,7 @@ VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
             },
             "per_row": {"type": "integer", "description": "Words per row; defaults to a 16-byte row."},
         },
-        "required": ["memory_reference"],
+        "required": ["address"],
     },
     "globals": {
         "description": (
@@ -816,17 +792,17 @@ async def _dispatch_vsc_inspect(
             return await vsc.frame(**args)
         case "eval":
             return await vsc.evaluate(**args)
-        case "breakpoints":
-            return await vsc.list_breakpoints()
-        case "set_breakpoints":
-            return await vsc.set_breakpoints(**args)
-        case "output":
+        case "program_output":
             return await vsc.program_output()
         case "disassemble":
             if "instruction_count" in args:
                 args["count"] = args.pop("instruction_count")
+            if "address" in args:
+                args["memory_reference"] = args.pop("address")
             return await vsc.disassemble(**args)
         case "memory":
+            if "address" in args:
+                args["memory_reference"] = args.pop("address")
             return await vsc.read_memory(**args)
         case "globals":
             return await vsc.list_globals(**args)
@@ -834,6 +810,62 @@ async def _dispatch_vsc_inspect(
             return await vsc.exec_gdb(**args, tool_name="vsc_inspect(operation='raw')")
         case _:
             raise ValueError(f"Unknown vsc_inspect operation: {operation!r}")
+
+
+# -- vsc_breakpoint -----------------------------------------------------------------
+
+_VSC_BREAKPOINT_SPECS = {
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "file": {"type": "string"},
+            "line": {"type": "integer"},
+            "functionName": {"type": "string"},
+            "condition": {"type": "string"},
+            "hitCondition": {"type": "string"},
+        },
+    },
+    "description": "Each entry is {file, line} or {functionName}, with an optional condition / hitCondition.",
+}
+
+VSC_BREAKPOINT_OPS: dict[str, dict[str, Any]] = {
+    "list": {
+        "description": "List the breakpoints currently set in VS Code.",
+        "properties": {},
+        "required": [],
+    },
+    "set": {
+        "description": "Add breakpoints in VS Code's UI, so the user sees them in the editor gutter.",
+        "properties": {"breakpoints": _VSC_BREAKPOINT_SPECS},
+        "required": ["breakpoints"],
+    },
+    "delete": {
+        "description": "Remove the breakpoints matching these entries.",
+        "properties": {"breakpoints": _VSC_BREAKPOINT_SPECS},
+        "required": ["breakpoints"],
+    },
+    "clear": {
+        "description": "Remove every breakpoint in VS Code, including ones the user set.",
+        "properties": {},
+        "required": [],
+    },
+}
+
+#: vsc_breakpoint operation -> the bridge's /breakpoints action.
+_VSC_BREAKPOINT_ACTIONS = {"set": "add", "delete": "remove", "clear": "clear"}
+
+
+async def _dispatch_vsc_breakpoint(
+    vsc: VSCodeDebugger, operation: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    if operation == "list":
+        return await vsc.list_breakpoints()
+    if operation in _VSC_BREAKPOINT_ACTIONS:
+        return await vsc.set_breakpoints(
+            args.pop("breakpoints", []), action=_VSC_BREAKPOINT_ACTIONS[operation], **args
+        )
+    raise ValueError(f"Unknown vsc_breakpoint operation: {operation!r}")
 
 
 VSCODE_TOOLS: list[Tool] = [
@@ -850,8 +882,14 @@ VSCODE_TOOLS: list[Tool] = [
         with_session=False,
     ),
     _dispatch_tool(
+        "vsc_breakpoint",
+        "List, add, or remove breakpoints in VS Code's UI -- the same ones the user sees in the editor gutter.",
+        VSC_BREAKPOINT_OPS,
+        with_session=False,
+    ),
+    _dispatch_tool(
         "vsc_inspect",
-        "Read-only: threads, stack, frame locals, expressions, breakpoints, captured output, disassembly, memory, globals, plus a raw-GDB-command escape hatch.",
+        "Read-only: threads, stack, frame locals, expressions, captured program output, disassembly, memory, globals, plus a raw-GDB-command escape hatch.",
         VSC_INSPECT_OPS,
         with_session=False,
     ),
@@ -869,6 +907,8 @@ async def _dispatch_vsc(
                 return await _dispatch_vsc_session(vsc, operation, args)
             case "vsc_exec":
                 return await _dispatch_vsc_exec(vsc, operation, args)
+            case "vsc_breakpoint":
+                return await _dispatch_vsc_breakpoint(vsc, operation, args)
             case "vsc_inspect":
                 return await _dispatch_vsc_inspect(vsc, operation, args)
             case _:
@@ -887,7 +927,7 @@ ALL_TOOLS = VSCODE_TOOLS + TOOLS
 def select_tools(which: str = "all") -> list[Tool]:
     """Trim the exposed surface.
 
-    If you only ever debug through VS Code, set GDB_MCP_TOOLS=vscode and the
+    If you only ever debug through VS Code, set BUDDY_DEBUGGER_TOOLS=vscode and the
     standalone GDB tools disappear (and vice versa for headless core-dump
     work).
     """
@@ -908,7 +948,7 @@ def build_server(
         hex_output=os.environ.get(ENV_VSCODE_HEX, "1") != "0",
     )
     exposed = select_tools(os.environ.get(ENV_TOOLS, "all"))
-    server: Server = Server("gdb-mcp")
+    server: Server = Server("buddy-debugger")
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -1003,7 +1043,7 @@ def main() -> None:
         # The transport is dead either way, so there's nothing left to do
         # but log clearly instead of an unhandled traceback and exit --
         # the client is expected to relaunch the server for its next call.
-        print("gdb-mcp: transport closed while a tool call was still running:", file=sys.stderr)
+        print("buddy-debugger: transport closed while a tool call was still running:", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
         raise SystemExit(1)
 

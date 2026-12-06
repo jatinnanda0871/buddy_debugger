@@ -19,7 +19,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 EXTENSION = REPO / "vscode-extension" / "extension.js"
 FAKE = REPO / "tests" / "fake_bridge.py"
-CLIENT = REPO / "src" / "gdb_mcp" / "vscode_bridge.py"
+CLIENT = REPO / "src" / "buddy_debugger" / "vscode_bridge.py"
 
 
 def extension_source() -> str:
@@ -78,7 +78,7 @@ def test_client_only_calls_routes_the_extension_serves():
 
 
 def extension_descriptor_fields() -> set[str]:
-    """Keys the extension writes into ~/.gdb-mcp/bridges/<pid>.json.
+    """Keys the extension writes into ~/.buddy-debugger/bridges/<pid>.json.
 
     Parses the `const info = {...}` literal (JS shorthand included, so `token,`
     counts) plus any later `info.field = ...` assignments.
@@ -153,7 +153,7 @@ def test_event_fields_the_client_reads_are_emitted_by_the_extension():
 
 def test_stop_event_names_agree():
     """vscode_bridge.STOP_EVENTS must match what the extension actually pushes."""
-    from gdb_mcp.vscode_bridge import STOP_EVENTS
+    from buddy_debugger.vscode_bridge import STOP_EVENTS
 
     source = extension_source()
     pushed = set(re.findall(r"pushEvent\('([a-zA-Z]+)'", source))

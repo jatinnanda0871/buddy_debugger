@@ -1,16 +1,37 @@
 {
-  "name": "gdb-mcp-bridge",
-  "displayName": "GDB MCP Bridge",
-  "description": "Exposes the active VS Code debug session to a local AI agent over DAP.",
+  "name": "buddy-debugger-bridge",
+  "displayName": "Buddy Debugger Bridge",
+  "description": "Exposes the active VS Code debug session to a local AI agent over DAP, so it can inspect and drive the session you're already debugging in.",
   "version": "0.1.0",
-  "publisher": "local",
-  "private": true,
+  "publisher": "tisec",
+  "icon": "icon.png",
   "license": "MIT",
+  "homepage": "https://github.com/jatinnanda0871/buddy_debugger#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jatinnanda0871/buddy_debugger.git",
+    "directory": "vscode-extension"
+  },
+  "bugs": {
+    "url": "https://github.com/jatinnanda0871/buddy_debugger/issues"
+  },
+  "keywords": [
+    "gdb",
+    "debugger",
+    "mcp",
+    "model context protocol",
+    "ai agent",
+    "cppdbg",
+    "c++",
+    "dap"
+  ],
   "engines": {
     "vscode": "^1.75.0"
   },
   "categories": [
-    "Debuggers"
+    "Debuggers",
+    "AI",
+    "Other"
   ],
   "activationEvents": [
     "onStartupFinished"
@@ -19,30 +40,30 @@
   "contributes": {
     "commands": [
       {
-        "command": "gdbMcpBridge.showStatus",
-        "title": "GDB MCP Bridge: Show Status",
-        "category": "GDB MCP"
+        "command": "buddyDebuggerBridge.showStatus",
+        "title": "Buddy Debugger Bridge: Show Status",
+        "category": "Buddy Debugger"
       },
       {
-        "command": "gdbMcpBridge.restart",
-        "title": "GDB MCP Bridge: Restart Server",
-        "category": "GDB MCP"
+        "command": "buddyDebuggerBridge.restart",
+        "title": "Buddy Debugger Bridge: Restart Server",
+        "category": "Buddy Debugger"
       },
       {
-        "command": "gdbMcpBridge.copyEndpoint",
-        "title": "GDB MCP Bridge: Copy Endpoint Info",
-        "category": "GDB MCP"
+        "command": "buddyDebuggerBridge.copyEndpoint",
+        "title": "Buddy Debugger Bridge: Copy Endpoint Info",
+        "category": "Buddy Debugger"
       }
     ],
     "configuration": {
-      "title": "GDB MCP Bridge",
+      "title": "Buddy Debugger Bridge",
       "properties": {
-        "gdbMcpBridge.enabled": {
+        "buddyDebuggerBridge.enabled": {
           "type": "boolean",
           "default": true,
           "description": "Run the local bridge server so an AI agent can inspect debug sessions."
         },
-        "gdbMcpBridge.transport": {
+        "buddyDebuggerBridge.transport": {
           "type": "string",
           "enum": [
             "auto",
@@ -52,7 +73,7 @@
           "default": "auto",
           "description": "auto uses a Unix domain socket on Linux/macOS (permission-scoped to your user) and a loopback TCP port on Windows."
         },
-        "gdbMcpBridge.port": {
+        "buddyDebuggerBridge.port": {
           "type": "number",
           "default": 0,
           "description": "TCP port when transport is tcp. 0 picks a free port."

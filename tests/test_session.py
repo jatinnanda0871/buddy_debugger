@@ -11,8 +11,8 @@ import sys
 
 import pytest
 
-from gdb_mcp.session import GdbError, GdbSession
-from gdb_mcp.tools import Debugger
+from buddy_debugger.session import GdbError, GdbSession
+from buddy_debugger.tools import Debugger
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_gdb.py")
 
@@ -140,7 +140,7 @@ async def test_close_is_idempotent(session):
 
 @pytest.fixture
 async def debugger(monkeypatch):
-    monkeypatch.setattr("gdb_mcp.tools.GdbSession", FakeGdbSession)
+    monkeypatch.setattr("buddy_debugger.tools.GdbSession", FakeGdbSession)
     dbg = Debugger()
     try:
         yield dbg
@@ -177,7 +177,7 @@ async def test_debugger_reports_still_running_rather_than_lying(debugger, tmp_pa
     await debugger.run(stop_at_main=False, timeout=5)
     out = await debugger.cont(timeout=0.3)
     assert out["state"] == "running"
-    assert "gdb_interrupt" in out["note"]
+    assert "gdb_exec(operation='interrupt')" in out["note"]
 
 
 async def test_debugger_missing_binary_is_a_clear_error(debugger):

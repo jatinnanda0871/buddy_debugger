@@ -21,11 +21,11 @@ from contextlib import asynccontextmanager
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from fake_bridge import FakeBridge
-from gdb_mcp import vscode_bridge
-from gdb_mcp.server import build_server
-from gdb_mcp.session import GdbSession
-from gdb_mcp.tools import Debugger
-from gdb_mcp.vscode_bridge import VSCodeDebugger
+from buddy_debugger import vscode_bridge
+from buddy_debugger.server import build_server
+from buddy_debugger.session import GdbSession
+from buddy_debugger.tools import Debugger
+from buddy_debugger.vscode_bridge import VSCodeDebugger
 
 FAKE_GDB = os.path.join(os.path.dirname(__file__), "fake_gdb.py")
 
@@ -58,7 +58,7 @@ async def gdb_connected(monkeypatch, tmp_path):
     # See test_server_protocol.py's module docstring: the session must be
     # entered/exited in the same task, so this is a context manager entered
     # directly inside each test, not a yield-based pytest fixture.
-    import gdb_mcp.tools as tools_module
+    import buddy_debugger.tools as tools_module
 
     monkeypatch.setattr(tools_module, "GdbSession", FakeGdbSession)
     monkeypatch.setattr(vscode_bridge, "BRIDGE_DIR", str(tmp_path / "no-bridges"))
@@ -189,3 +189,40 @@ async def test_vsc_dispatch_chain_reaches_the_real_bridge(tmp_path, monkeypatch)
             )
         )
         assert eval_result["value"] == "0x2a"
+
+
+async def test_vsc_breakpoint_operations_map_onto_bridge_actions(tmp_path, monkeypatch):
+    """vsc_breakpoint's set/list/clear mirror gdb_breakpoint's names but must
+    still reach the bridge's add/clear actions."""
+    async with vsc_connected(tmp_path, monkeypatch) as (fake, client):
+        spec = {"file": "/src/a.c", "line": 12}
+        await client.call_tool("vsc_breakpoint", {"operation": "set", "breakpoints": [spec]})
+        assert fake.breakpoints == [spec]
+
+        listing = payload(await client.call_tool("vsc_breakpoint", {"operation": "list"}))
+        assert listing["breakpoints"] == [spec]
+
+        await client.call_tool("vsc_breakpoint", {"operation": "clear"})
+        assert fake.breakpoints == []
+
+
+async def test_vsc_inspect_takes_address_like_gdb_inspect(tmp_path, monkeypatch):
+    """`address` is the shared field name; it must still arrive as DAP's memoryReference."""
+    async with vsc_connected(tmp_path, monkeypatch) as (fake, client):
+        fake.add_session()
+        fake.set_stopped(thread_id=1)
+        fake.dap_responses["disassemble"] = {"instructions": [{"address": "0x10"}]}
+        result = await client.call_tool(
+            "vsc_inspect",
+            {"operation": "disassemble", "address": "0x10", "instruction_count": 1},
+        )
+        assert result.isError is False
+        assert fake.dap_calls[-1] == (
+            "disassemble",
+            {
+                "memoryReference": "0x10",
+                "instructionCount": 1,
+                "instructionOffset": 0,
+                "resolveSymbols": True,
+            },
+        )

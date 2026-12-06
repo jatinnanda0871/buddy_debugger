@@ -3,15 +3,15 @@
 This is the configuration the project actually targets: C++, cppdbg, gdb. The
 debugpy tests next door cover the plain-DAP paths, but they can only assert
 that the GDB-backed tools *refuse*. Everything here is the other half --
-vsc_exec, vsc_globals, vsc_memory and vsc_disassemble doing real work.
+vsc_inspect's raw, globals, memory and disassemble operations doing real work.
 
-Requires, on top of GDB_MCP_LIVE_BRIDGE=1:
+Requires, on top of BUDDY_DEBUGGER_LIVE_BRIDGE=1:
 
   * the C/C++ extension (ms-vscode.cpptools) in the VS Code running the bridge
   * a gdb and a compiled target reachable by that VS Code
 
 On Windows the target is built and debugged inside WSL, with cppdbg reaching it
-over pipeTransport; on Linux everything is local. Set GDB_MCP_CPP_PROGRAM to
+over pipeTransport; on Linux everything is local. Set BUDDY_DEBUGGER_CPP_PROGRAM to
 point at a prebuilt binary and skip the automatic build.
 """
 
@@ -34,7 +34,7 @@ SOURCE = HERE / "target.cpp"
 #: `if ((int)out->length > limit)` -- reached, with locals already bound.
 BREAKPOINT_LINE = 27
 
-WSL_DISTRO = os.environ.get("GDB_MCP_WSL_DISTRO", "Ubuntu-24.04")
+WSL_DISTRO = os.environ.get("BUDDY_DEBUGGER_WSL_DISTRO", "Ubuntu-24.04")
 
 
 def _wsl_available() -> bool:
@@ -51,7 +51,7 @@ def _wsl_available() -> bool:
 @pytest.fixture(scope="session")
 def cpp_program(tmp_path_factory) -> str:
     """Path to a debuggable C++ binary, as the debug adapter will see it."""
-    preset = os.environ.get("GDB_MCP_CPP_PROGRAM")
+    preset = os.environ.get("BUDDY_DEBUGGER_CPP_PROGRAM")
     if preset:
         return preset
 
@@ -59,13 +59,13 @@ def cpp_program(tmp_path_factory) -> str:
         if not _wsl_available():
             pytest.skip(
                 f"needs WSL ({WSL_DISTRO}) with gdb and clang++-14, or "
-                "GDB_MCP_CPP_PROGRAM pointing at a prebuilt binary"
+                "BUDDY_DEBUGGER_CPP_PROGRAM pointing at a prebuilt binary"
             )
-        out = "/tmp/gdb-mcp-live/target"
+        out = "/tmp/buddy-debugger-live/target"
         build = subprocess.run(
             [
                 "wsl", "-d", WSL_DISTRO, "-e", "sh", "-c",
-                "mkdir -p /tmp/gdb-mcp-live && clang++-14 -g -O0 -std=c++17 "
+                "mkdir -p /tmp/buddy-debugger-live && clang++-14 -g -O0 -std=c++17 "
                 "-fno-omit-frame-pointer "
                 "$(wslpath -a '" + str(SOURCE) + "') -o " + out,
             ],
@@ -93,7 +93,7 @@ def cpp_program(tmp_path_factory) -> str:
 @pytest.fixture(scope="session")
 def cpp_config(cpp_program: str) -> dict:
     config = {
-        "name": "gdb-mcp cpp live test",
+        "name": "buddy-debugger cpp live test",
         "type": "cppdbg",
         "request": "launch",
         "program": cpp_program,
@@ -105,7 +105,7 @@ def cpp_config(cpp_program: str) -> dict:
     }
     if sys.platform == "win32":
         repo = HERE.parent.parent
-        config["cwd"] = "/tmp/gdb-mcp-live"
+        config["cwd"] = "/tmp/buddy-debugger-live"
         config["pipeTransport"] = {
             # `sh -c` is required: cppdbg passes the debugger command as a
             # single argument ("/usr/bin/gdb --interpreter=mi"), so without a
@@ -296,7 +296,7 @@ async def test_continue_to_exit_captures_stdout(cpp_paused):
 
 
 async def test_integers_evaluate_in_hex_like_the_gdb_backend(cpp_paused):
-    """gdb_eval reports 0x11 for this; vsc_eval must not report 17."""
+    """gdb_inspect eval reports 0x11 for this; vsc_inspect eval must not report 17."""
     bridge, _stop = cpp_paused
     result = await bridge.evaluate("g_connection_count")
     assert result["value"].startswith("0x"), result

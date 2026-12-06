@@ -1,4 +1,4 @@
-"""Reverse execution: gdb_record (start/stop recording) and gdb_reverse
+"""Reverse execution: gdb_session record (start/stop recording) and gdb_exec reverse-*
 (reverse-continue/step/next/finish), driven against tests/fake_gdb.py.
 
 Real gdb only accepts `--reverse` execution commands while a process record is
@@ -14,8 +14,8 @@ import sys
 
 import pytest
 
-from gdb_mcp.session import GdbError, GdbSession
-from gdb_mcp.tools import Debugger
+from buddy_debugger.session import GdbError, GdbSession
+from buddy_debugger.tools import Debugger
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_gdb.py")
 
@@ -43,7 +43,7 @@ class FakeGdbSession(GdbSession):
 
 @pytest.fixture
 async def debugger(monkeypatch):
-    import gdb_mcp.tools as tools_module
+    import buddy_debugger.tools as tools_module
 
     monkeypatch.setattr(tools_module, "GdbSession", FakeGdbSession)
     dbg = Debugger(gdb_path=sys.executable)
@@ -55,7 +55,7 @@ async def debugger(monkeypatch):
 
 
 async def test_reverse_without_recording_gives_a_clear_error(debugger):
-    with pytest.raises(GdbError, match="gdb_record"):
+    with pytest.raises(GdbError, match="operation='record'"):
         await debugger.reverse(kind="continue")
 
 
@@ -71,7 +71,7 @@ async def test_record_start_then_reverse_continue_stops(debugger):
 async def test_record_stop_disables_reverse_again(debugger):
     await debugger.record(action="start")
     await debugger.record(action="stop")
-    with pytest.raises(GdbError, match="gdb_record"):
+    with pytest.raises(GdbError, match="operation='record'"):
         await debugger.reverse(kind="step")
 
 

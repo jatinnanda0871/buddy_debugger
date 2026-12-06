@@ -15,8 +15,8 @@ import sys
 
 import pytest
 
-from gdb_mcp.session import GdbSession
-from gdb_mcp.tools import Debugger
+from buddy_debugger.session import GdbSession
+from buddy_debugger.tools import Debugger
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_gdb.py")
 
@@ -44,7 +44,7 @@ class FakeGdbSession(GdbSession):
 
 @pytest.fixture
 async def debugger(monkeypatch):
-    import gdb_mcp.tools as tools_module
+    import buddy_debugger.tools as tools_module
 
     monkeypatch.setattr(tools_module, "GdbSession", FakeGdbSession)
     dbg = Debugger(gdb_path=sys.executable)

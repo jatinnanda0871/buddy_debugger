@@ -54,7 +54,7 @@ _recording = False
 
 #: The one breakpoint -break-insert creates, mutated in place by
 #: -break-condition / -break-after so -break-list can reflect edits --
-#: needed to exercise gdb_modify_breakpoint without a real gdb.
+#: needed to exercise gdb_breakpoint(operation="modify") without a real gdb.
 _breakpoint: dict[str, str] = {}
 
 

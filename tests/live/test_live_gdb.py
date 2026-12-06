@@ -12,7 +12,7 @@ import os
 
 import pytest
 
-from gdb_mcp.tools import WORD_SIZES
+from buddy_debugger.tools import WORD_SIZES
 
 pytestmark = pytest.mark.live
 
@@ -167,7 +167,7 @@ async def test_struct_pointers_dereference(stopped_in_parse_header):
 
 
 async def test_unknown_symbol_is_a_clear_error(stopped_in_parse_header):
-    from gdb_mcp.session import GdbError
+    from buddy_debugger.session import GdbError
 
     with pytest.raises(GdbError, match="No symbol"):
         await stopped_in_parse_header.evaluate("no_such_symbol_here")
@@ -177,7 +177,7 @@ async def test_inferior_function_calls_are_blocked_by_default(
     stopped_in_parse_header,
 ):
     """`print f()` really runs f() inside the target; that needs opting in."""
-    from gdb_mcp.session import GdbError
+    from buddy_debugger.session import GdbError
 
     with pytest.raises(GdbError):
         await stopped_in_parse_header.evaluate("strlen(raw)")
@@ -306,9 +306,9 @@ async def test_draining_output_twice_explains_the_empty_result(
 async def test_reverse_without_recording_gives_a_clear_error(stopped_in_parse_header):
     """The fake proves the wrapping logic; this proves real gdb actually
     raises on a bare `--reverse` and that the wrapped message still matches."""
-    from gdb_mcp.session import GdbError
+    from buddy_debugger.session import GdbError
 
-    with pytest.raises(GdbError, match="gdb_record"):
+    with pytest.raises(GdbError, match="operation='record'"):
         await stopped_in_parse_header.reverse(kind="step")
 
 
@@ -323,7 +323,7 @@ async def test_reverse_step_undoes_forward_steps(stopped_in_parse_header):
     hand (60s+ per step, never finishing) against real gdb 15.1. Recording
     only the plain loop body avoids that entirely and each step is
     sub-10ms. This is a real gdb/record-full limitation, not something this
-    project can paper over -- see the README caveat next to gdb_record.
+    project can paper over -- see the README caveat next to gdb_session record.
     """
     debugger = stopped_in_parse_header
     past_strlen = await debugger.step(kind="next", timeout=30)
@@ -371,7 +371,7 @@ async def test_core_dump_round_trip(crashed, target_binary, tmp_path):
     assert os.path.exists(core), "gdb did not write a core file"
     await debugger.stop(session="crash", kill=True)
 
-    # load_core must open its own session rather than demanding gdb_start.
+    # load_core must open its own session rather than demanding a separate start.
     loaded = await debugger.load_core(target_binary, core, session="post")
     funcs = [frame["func"] for frame in loaded["backtrace"]]
     assert "main" in funcs

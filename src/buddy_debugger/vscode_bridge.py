@@ -1,4 +1,4 @@
-"""Client for the VS Code GDB MCP Bridge extension.
+"""Client for the VS Code Buddy Debugger Bridge extension.
 
 Talks DAP to the debug session VS Code already owns.  This is the only way to
 inspect a session started with F5: Linux allows one ptrace tracer per process,
@@ -69,7 +69,7 @@ def _parse_info_variables(text: str) -> list[dict[str, Any]]:
         found.append(entry)
     return found
 
-BRIDGE_DIR = os.path.join(os.path.expanduser("~"), ".gdb-mcp", "bridges")
+BRIDGE_DIR = os.path.join(os.path.expanduser("~"), ".buddy-debugger", "bridges")
 
 #: DAP request per step kind.
 RESUME_COMMANDS = {
@@ -178,9 +178,9 @@ def discover(workspace: str | None = None) -> dict[str, Any]:
 
     if not candidates:
         raise BridgeNotFound(
-            "No VS Code window is running the GDB MCP Bridge extension. "
+            "No VS Code window is running the Buddy Debugger Bridge extension. "
             "Open the project in VS Code and check that the extension is "
-            "installed and enabled (command: 'GDB MCP Bridge: Show Status')."
+            "installed and enabled (command: 'Buddy Debugger Bridge: Show Status')."
         )
 
     if workspace:
@@ -345,12 +345,13 @@ class VSCodeDebugger:
                 if await self._active_session() is None:
                     raise BridgeError(
                         f"the debug session ended before {command!r} could run, "
-                        "so there is no state left to inspect. Check vsc_status, "
-                        "or start a new session with vsc_launch."
+                        "so there is no state left to inspect. Check "
+                        "vsc_session(operation='status'), or start a new session "
+                        "with vsc_session(operation='launch')."
                     ) from exc
             raise BridgeError(
                 f"the debug adapter canceled {command!r} -- the session is "
-                "shutting down. Check vsc_status."
+                "shutting down. Check vsc_session(operation='status')."
             ) from exc
 
     # -- session ------------------------------------------------------------
@@ -370,8 +371,9 @@ class VSCodeDebugger:
         if active is None:
             out["state"] = "no active debug session"
             out["hint"] = (
-                "Start one with F5, or call vsc_launch with a launch.json "
-                "configuration name (vsc_configs lists them)."
+                "Start one with F5, or call vsc_session(operation='launch') "
+                "with a launch.json configuration name "
+                "(vsc_session(operation='configs') lists them)."
             )
             return out
 
@@ -382,7 +384,10 @@ class VSCodeDebugger:
         }
         if not active.get("stopped"):
             out["state"] = "running"
-            out["hint"] = "Call vsc_pause to halt it, or vsc_wait_stop."
+            out["hint"] = (
+                "Call vsc_exec(operation='pause') to halt it, or "
+                "vsc_exec(operation='wait_stop')."
+            )
             return out
 
         out["state"] = "stopped"
@@ -500,8 +505,8 @@ class VSCodeDebugger:
             if running_hint:
                 out["note"] = (
                     "The program did not stop within the timeout. It is still "
-                    "running -- call vsc_pause to halt it, or vsc_wait_stop "
-                    "with a longer timeout."
+                    "running -- call vsc_exec(operation='pause') to halt it, or "
+                    "vsc_exec(operation='wait_stop') with a longer timeout."
                 )
             return out
 
@@ -766,8 +771,8 @@ class VSCodeDebugger:
         )
         raise BridgeError(
             f"{tool} needs a GDB-backed debug session, but this one is {detail}. "
-            "Use vsc_eval / vsc_frame / vsc_backtrace, which are plain DAP and "
-            "work with any adapter. For GDB features on Windows, set the "
+            "vsc_inspect's eval / frame / backtrace operations are plain DAP "
+            "and work with any adapter. For GDB features on Windows, set the "
             "launch.json type to 'cppdbg' with a MinGW or WSL gdb."
         )
 
@@ -791,10 +796,12 @@ class VSCodeDebugger:
         if session.get("type") not in GDB_BACKED_TYPES:
             return
         with contextlib.suppress(BridgeError):
-            await self.exec_gdb("set output-radix 16", tool_name="vsc_eval")
+            await self.exec_gdb(
+                "set output-radix 16", tool_name="vsc_inspect(operation='eval')"
+            )
 
     async def exec_gdb(
-        self, command: str, *, tool_name: str = "vsc_exec"
+        self, command: str, *, tool_name: str = "vsc_inspect(operation='raw')"
     ) -> dict[str, Any]:
         """Run a raw GDB command through cppdbg's `-exec` REPL escape."""
         await self._require_gdb_backend(tool_name)
@@ -947,7 +954,8 @@ class VSCodeDebugger:
         scopes -- so it goes through the raw GDB escape.
         """
         listing = await self.exec_gdb(
-            f"info variables {pattern or ''}".strip(), tool_name="vsc_globals"
+            f"info variables {pattern or ''}".strip(),
+            tool_name="vsc_inspect(operation='globals')",
         )
         text = listing.get("output", "")
         names = _parse_info_variables(text)
@@ -990,6 +998,7 @@ class VSCodeDebugger:
         if not names and not text.strip():
             out["note"] = (
                 "No output. cppdbg routes some -exec output to the Debug "
-                "Console; check it there, or use gdb_globals against a core dump."
+                "Console; check it there, or use gdb_inspect(operation='globals') "
+                "against a core dump."
             )
         return out

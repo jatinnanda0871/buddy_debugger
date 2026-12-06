@@ -39,7 +39,7 @@ _STARTUP_COMMANDS = (
     # agree with each other rather than mixing radices.
     "-gdb-set output-radix 16",
     # Safety default: block inferior function calls during expression
-    # evaluation.  gdb_eval() lifts this per-call when explicitly asked.
+    # evaluation.  Debugger.evaluate() lifts this per-call when explicitly asked.
     "-gdb-set may-call-functions off",
     # Needed for -exec-interrupt to work on a running inferior.
     "-gdb-set mi-async on",

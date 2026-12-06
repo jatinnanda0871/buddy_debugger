@@ -1,4 +1,4 @@
-"""gdb-mcp: drive GDB from an AI agent over GDB/MI."""
+"""buddy-debugger: drive GDB from an AI agent over GDB/MI."""
 
 from .session import CommandResult, GdbError, GdbSession, GdbStartupError, StopEvent
 from .tools import Debugger

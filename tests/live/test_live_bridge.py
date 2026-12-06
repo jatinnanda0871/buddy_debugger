@@ -2,14 +2,14 @@
 
 Requires a VS Code window running the extension AND an explicit opt-in:
 
-    GDB_MCP_LIVE_BRIDGE=1 pytest tests/live/test_live_bridge.py
+    BUDDY_DEBUGGER_LIVE_BRIDGE=1 pytest tests/live/test_live_bridge.py
 
 These start and stop debug sessions in your editor, which is why merely having
 VS Code open is not enough to trigger them.
 
 The target is Python (debugpy) because that adapter is installable anywhere.
-That covers all the plain-DAP paths; the cppdbg-only tools (vsc_exec,
-vsc_globals) are covered here just by asserting they refuse cleanly.
+That covers all the plain-DAP paths; the cppdbg-only operations (vsc_inspect's
+raw and globals) are covered here just by asserting they refuse cleanly.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ BREAKPOINT_LINE = 22  # `total = sum(scratch)` in target.py -- reachable
 
 def debugpy_config(program: str) -> dict:
     return {
-        "name": "gdb-mcp live test",
+        "name": "buddy-debugger live test",
         "type": "debugpy",
         "request": "launch",
         "program": program,
@@ -61,7 +61,7 @@ async def paused(live_bridge, python_target):
 
 
 async def test_bridge_is_discoverable(live_bridge):
-    from gdb_mcp.vscode_bridge import discover
+    from buddy_debugger.vscode_bridge import discover
 
     info = discover()
     assert info["transport"] in ("unix", "tcp")
@@ -76,7 +76,7 @@ async def test_status_without_a_session_says_so(live_bridge):
     status = await live_bridge.status()
     assert status["bridge"] == "connected"
     if status["state"] == "no active debug session":
-        assert "vsc_launch" in status["hint"]
+        assert "vsc_session(operation='launch')" in status["hint"]
 
 
 async def test_launch_configurations_can_be_listed(live_bridge):
@@ -173,7 +173,7 @@ async def test_program_output_is_captured(paused):
 
 async def test_exec_refuses_on_a_non_gdb_adapter(paused):
     """debugpy has no `-exec`; the refusal must name a way forward."""
-    from gdb_mcp.vscode_bridge import BridgeError
+    from buddy_debugger.vscode_bridge import BridgeError
 
     bridge, _stop = paused
     with pytest.raises(BridgeError, match="GDB-backed"):
@@ -181,7 +181,7 @@ async def test_exec_refuses_on_a_non_gdb_adapter(paused):
 
 
 async def test_globals_refuses_on_a_non_gdb_adapter(paused):
-    from gdb_mcp.vscode_bridge import BridgeError
+    from buddy_debugger.vscode_bridge import BridgeError
 
     bridge, _stop = paused
     with pytest.raises(BridgeError, match="GDB-backed"):
@@ -190,7 +190,7 @@ async def test_globals_refuses_on_a_non_gdb_adapter(paused):
 
 async def test_inspecting_after_the_session_ends_is_explained(paused):
     """A bare DAP "Canceled" tells an agent nothing."""
-    from gdb_mcp.vscode_bridge import BridgeError
+    from buddy_debugger.vscode_bridge import BridgeError
 
     bridge, _stop = paused
     await bridge.set_breakpoints([], action="clear")

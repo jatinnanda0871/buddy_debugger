@@ -1,4 +1,4 @@
-"""Concurrent gdb_start for the same session name must not leak a session.
+"""Concurrent gdb_session start for the same session name must not leak a session.
 
 Debugger.start() reads the session dict, then `await`s a real subprocess
 spawn before writing back to it. Two concurrent starts for the same name can
@@ -12,9 +12,9 @@ import asyncio
 import os
 import sys
 
-from gdb_mcp import tools as tools_module
-from gdb_mcp.session import GdbSession
-from gdb_mcp.tools import Debugger
+from buddy_debugger import tools as tools_module
+from buddy_debugger.session import GdbSession
+from buddy_debugger.tools import Debugger
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_gdb.py")
 

@@ -66,7 +66,7 @@ async def debugger(gdb_path: str):
     Depends on gdb_path so that every test using it skips on a machine without
     gdb, rather than only the ones that also need a compiled target.
     """
-    from gdb_mcp.tools import Debugger
+    from buddy_debugger.tools import Debugger
 
     dbg = Debugger()
     try:
@@ -96,10 +96,10 @@ def live_bridge():
     stop debug sessions in the developer's editor, which is far too intrusive
     to happen merely because VS Code happened to be open.
     """
-    if os.environ.get("GDB_MCP_LIVE_BRIDGE") != "1":
-        pytest.skip("set GDB_MCP_LIVE_BRIDGE=1 to drive the real VS Code bridge")
+    if os.environ.get("BUDDY_DEBUGGER_LIVE_BRIDGE") != "1":
+        pytest.skip("set BUDDY_DEBUGGER_LIVE_BRIDGE=1 to drive the real VS Code bridge")
 
-    from gdb_mcp.vscode_bridge import BridgeError, VSCodeDebugger, discover
+    from buddy_debugger.vscode_bridge import BridgeError, VSCodeDebugger, discover
 
     try:
         discover()

@@ -9,8 +9,8 @@ import os
 import pytest
 
 from fake_bridge import FakeBridge
-from gdb_mcp import vscode_bridge
-from gdb_mcp.vscode_bridge import (
+from buddy_debugger import vscode_bridge
+from buddy_debugger.vscode_bridge import (
     BridgeClient,
     BridgeError,
     BridgeNotFound,
@@ -52,7 +52,7 @@ async def test_discover_finds_live_bridge(bridge):
 
 async def test_discover_without_bridge_explains_how_to_fix(tmp_path, monkeypatch):
     monkeypatch.setattr(vscode_bridge, "BRIDGE_DIR", str(tmp_path / "empty"))
-    with pytest.raises(BridgeNotFound, match="GDB MCP Bridge extension"):
+    with pytest.raises(BridgeNotFound, match="Buddy Debugger Bridge extension"):
         discover()
 
 
@@ -110,14 +110,14 @@ async def test_unreachable_bridge_is_reported_clearly(bridge):
 async def test_status_without_session_tells_the_agent_what_to_do(debugger):
     result = await debugger.status()
     assert result["state"] == "no active debug session"
-    assert "vsc_launch" in result["hint"]
+    assert "vsc_session(operation='launch')" in result["hint"]
 
 
 async def test_status_running(bridge, debugger):
     bridge.add_session()
     result = await debugger.status()
     assert result["state"] == "running"
-    assert "vsc_pause" in result["hint"]
+    assert "vsc_exec(operation='pause')" in result["hint"]
 
 
 async def test_status_stopped_includes_frame_and_source(bridge, debugger, tmp_path):
@@ -183,7 +183,7 @@ async def test_continue_that_never_stops_reports_running(bridge, debugger):
 
     result = await debugger.resume("continue", timeout=0.5)
     assert result["state"] == "running"
-    assert "vsc_pause" in result["note"]
+    assert "vsc_exec(operation='pause')" in result["note"]
 
 
 async def test_program_exit_is_reported_as_exited(bridge, debugger):
@@ -444,7 +444,7 @@ async def test_client_speaks_http_over_a_unix_socket(tmp_path, monkeypatch):
 
 
 async def test_gdb_backed_session_is_switched_to_hex(bridge, debugger):
-    """Otherwise the same variable reads 0x11 via gdb_eval and 17 via vsc_eval."""
+    """Otherwise the same variable reads 0x11 via gdb_inspect and 17 via vsc_inspect."""
     bridge.add_session(type="cppdbg")
     bridge.set_stopped(thread_id=1)
     bridge.dap_responses["stackTrace"] = {"stackFrames": [{"id": 1, "name": "f"}]}
@@ -480,7 +480,7 @@ async def test_non_gdb_adapters_are_left_alone(bridge, debugger):
 
 
 async def test_hex_output_can_be_switched_off(bridge):
-    from gdb_mcp.vscode_bridge import VSCodeDebugger
+    from buddy_debugger.vscode_bridge import VSCodeDebugger
 
     plain = VSCodeDebugger(hex_output=False)
     bridge.add_session(type="cppdbg")
