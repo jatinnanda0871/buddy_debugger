@@ -7,8 +7,8 @@ import base64
 import pytest
 
 from fake_bridge import FakeBridge  # noqa: F401 - fixture support
-from gdb_mcp.tools import build_word_rows, decode_words, render_rows, to_int
-from gdb_mcp.vscode_bridge import BridgeError, _parse_info_variables
+from buddy_debugger.tools import build_word_rows, decode_words, render_rows, to_int
+from buddy_debugger.vscode_bridge import BridgeError, _parse_info_variables
 
 # -- word grouping ------------------------------------------------------------
 
@@ -154,7 +154,7 @@ async def bridge(tmp_path, monkeypatch):
     import json
     import os
 
-    from gdb_mcp import vscode_bridge
+    from buddy_debugger import vscode_bridge
 
     monkeypatch.setattr(vscode_bridge, "BRIDGE_DIR", str(tmp_path / "bridges"))
     os.makedirs(vscode_bridge.BRIDGE_DIR, exist_ok=True)
@@ -170,7 +170,7 @@ async def bridge(tmp_path, monkeypatch):
 
 @pytest.fixture
 def debugger(bridge):
-    from gdb_mcp.vscode_bridge import VSCodeDebugger
+    from buddy_debugger.vscode_bridge import VSCodeDebugger
 
     return VSCodeDebugger()
 
@@ -302,9 +302,9 @@ async def test_vsc_globals_empty_output_explains_the_console_quirk(bridge, debug
 async def gdb_debugger(monkeypatch):
     from test_session import FakeGdbSession
 
-    from gdb_mcp.tools import Debugger
+    from buddy_debugger.tools import Debugger
 
-    monkeypatch.setattr("gdb_mcp.tools.GdbSession", FakeGdbSession)
+    monkeypatch.setattr("buddy_debugger.tools.GdbSession", FakeGdbSession)
     dbg = Debugger()
     await dbg.start()
     try:

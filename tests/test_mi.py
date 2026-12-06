@@ -2,8 +2,8 @@
 
 import pytest
 
-from gdb_mcp import mi
-from gdb_mcp.mi import parse_line
+from buddy_debugger import mi
+from buddy_debugger.mi import parse_line
 
 
 def test_prompt():

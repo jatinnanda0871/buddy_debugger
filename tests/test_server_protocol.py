@@ -4,9 +4,9 @@ These drive the real server the way a client does: initialize, list tools, call
 tools.  They exist mainly to pin the `isError` contract -- a debugger whose
 failures look like successes is worse than one that fails loudly.
 
-The surface is 7 dispatcher tools (`gdb_session`, `gdb_exec`, `gdb_breakpoint`,
-`gdb_inspect`, `vsc_session`, `vsc_exec`, `vsc_inspect`), each taking an
-`operation` field. Calls below always include one.
+The surface is 8 dispatcher tools (`gdb_session`, `gdb_exec`, `gdb_breakpoint`,
+`gdb_inspect`, `vsc_session`, `vsc_exec`, `vsc_breakpoint`, `vsc_inspect`), each
+taking an `operation` field. Calls below always include one.
 
 Note the session is entered with `async with` inside each test rather than via
 a yield fixture: the SDK's session is built on anyio task groups, which must be
@@ -22,10 +22,10 @@ from contextlib import asynccontextmanager
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from gdb_mcp import vscode_bridge
-from gdb_mcp.server import ALL_TOOLS, build_server
-from gdb_mcp.tools import Debugger
-from gdb_mcp.vscode_bridge import VSCodeDebugger
+from buddy_debugger import vscode_bridge
+from buddy_debugger.server import ALL_TOOLS, build_server
+from buddy_debugger.tools import Debugger
+from buddy_debugger.vscode_bridge import VSCodeDebugger
 
 
 @asynccontextmanager
@@ -46,7 +46,7 @@ def payload(result):
 async def test_initialize_and_list_tools(tmp_path, monkeypatch):
     async with connected(tmp_path, monkeypatch) as client:
         listed = await client.list_tools()
-        assert len(listed.tools) == len(ALL_TOOLS) == 7
+        assert len(listed.tools) == len(ALL_TOOLS) == 8
         names = {t.name for t in listed.tools}
         assert names == {
             "gdb_session",
@@ -55,6 +55,7 @@ async def test_initialize_and_list_tools(tmp_path, monkeypatch):
             "gdb_inspect",
             "vsc_session",
             "vsc_exec",
+            "vsc_breakpoint",
             "vsc_inspect",
         }
 
@@ -83,7 +84,7 @@ async def test_missing_bridge_sets_is_error(tmp_path, monkeypatch):
     async with connected(tmp_path, monkeypatch) as client:
         result = await client.call_tool("vsc_session", {"operation": "status"})
         assert result.isError is True
-        assert "GDB MCP Bridge extension" in payload(result)["error"]
+        assert "Buddy Debugger Bridge extension" in payload(result)["error"]
 
 
 async def test_missing_session_sets_is_error(tmp_path, monkeypatch):
@@ -211,7 +212,7 @@ async def test_unexpected_argument_does_not_crash_the_server(tmp_path, monkeypat
 # test_server_schema.py already proves every operation's required-field
 # enforcement exhaustively at the schema level. These prove the same
 # rejections actually surface correctly through the real call_tool() handler
-# for every one of the 7 tools -- the wiring, not just the schema fragment.
+# for every one of the 8 tools -- the wiring, not just the schema fragment.
 
 
 ALL_TOOL_NAMES = [t.name for t in ALL_TOOLS]
@@ -272,7 +273,7 @@ async def test_absolute_missing_gdb_path_is_a_clean_error(tmp_path, monkeypatch)
         assert "could not launch" in payload(result)["error"]
 
 
-@pytest.mark.parametrize("operation", ["backtrace", "threads", "output"])
+@pytest.mark.parametrize("operation", ["backtrace", "threads", "program_output"])
 async def test_vscode_tools_fail_clearly_without_a_bridge(operation, tmp_path, monkeypatch):
     async with connected(tmp_path, monkeypatch) as client:
         result = await client.call_tool("vsc_inspect", {"operation": operation})

@@ -1,7 +1,7 @@
 """Structural + negative tests for the operation-dispatch schema machinery.
 
 Data-driven over server.py's own `*_OPS` tables rather than hand-enumerated,
-so every operation across all 7 tools gets required-field and
+so every operation across all 8 tools gets required-field and
 unknown-operation coverage automatically -- adding or changing an operation
 in an OPS table gets these checks for free, instead of relying on someone
 remembering to add a matching test.
@@ -16,13 +16,14 @@ from __future__ import annotations
 import jsonschema
 import pytest
 
-from gdb_mcp.server import (
+from buddy_debugger.server import (
     ALL_TOOLS,
     GDB_BREAKPOINT_OPS,
     GDB_EXEC_OPS,
     GDB_INSPECT_OPS,
     GDB_SESSION_OPS,
     TOOLS,
+    VSC_BREAKPOINT_OPS,
     VSC_EXEC_OPS,
     VSC_INSPECT_OPS,
     VSC_SESSION_OPS,
@@ -38,6 +39,7 @@ TOOL_OPS = {
     "gdb_inspect": GDB_INSPECT_OPS,
     "vsc_session": VSC_SESSION_OPS,
     "vsc_exec": VSC_EXEC_OPS,
+    "vsc_breakpoint": VSC_BREAKPOINT_OPS,
     "vsc_inspect": VSC_INSPECT_OPS,
 }
 SCHEMAS = {t.name: t.inputSchema for t in ALL_TOOLS}
@@ -62,13 +64,60 @@ def _placeholder_for(field_schema: dict) -> object:
     )
 
 
-# -- shape of the 7 tools themselves ------------------------------------------
+# -- shape of the 8 tools themselves ------------------------------------------
 
 
-def test_exactly_seven_tools():
-    assert len(ALL_TOOLS) == 7
+def test_exactly_eight_tools():
+    assert len(ALL_TOOLS) == 8
     assert len(TOOLS) == 4
-    assert len(VSCODE_TOOLS) == 3
+    assert len(VSCODE_TOOLS) == 4
+
+
+def test_both_backends_have_the_same_four_tool_groups():
+    def groups(tools):
+        return {t.name.split("_", 1)[1] for t in tools}
+
+    assert groups(TOOLS) == groups(VSCODE_TOOLS) == {"session", "exec", "breakpoint", "inspect"}
+
+
+# Operations both backends support must be spelled the same way on both, so
+# the model doesn't have to remember two vocabularies for one concept.
+SHARED_OPERATIONS = [
+    ("exec", "continue"),
+    ("exec", "next"),
+    ("exec", "step"),
+    ("exec", "finish"),
+    ("breakpoint", "list"),
+    ("breakpoint", "set"),
+    ("breakpoint", "delete"),
+    ("inspect", "backtrace"),
+    ("inspect", "frame"),
+    ("inspect", "eval"),
+    ("inspect", "threads"),
+    ("inspect", "memory"),
+    ("inspect", "globals"),
+    ("inspect", "disassemble"),
+    ("inspect", "program_output"),
+    ("inspect", "raw"),
+]
+
+
+@pytest.mark.parametrize("group,operation", SHARED_OPERATIONS)
+def test_shared_operation_has_the_same_name_on_both_backends(group, operation):
+    assert operation in TOOL_OPS[f"gdb_{group}"]
+    assert operation in TOOL_OPS[f"vsc_{group}"]
+
+
+def test_operation_names_are_snake_case():
+    """No camelCase stragglers (stepIn/stepOut) next to snake_case ones."""
+    for tool_name, ops in TOOL_OPS.items():
+        for op in ops:
+            assert op == op.lower(), f"{tool_name}: {op}"
+
+
+def test_memory_operation_uses_the_same_address_field_on_both_backends():
+    assert GDB_INSPECT_OPS["memory"]["required"] == ["address"]
+    assert VSC_INSPECT_OPS["memory"]["required"] == ["address"]
 
 
 def test_every_tool_name_matches_a_known_ops_table():
@@ -169,7 +218,7 @@ TYPED_FIELD_CASES = [
     ("gdb_breakpoint", "delete", "number", "not-a-number"),
     ("gdb_inspect", "memory", "word_size", 1),  # enum is [4, 8]
     ("gdb_exec", "run", "stop_at_main", "yes"),  # boolean expected
-    ("vsc_inspect", "set_breakpoints", "breakpoints", "not-an-array"),
+    ("vsc_breakpoint", "set", "breakpoints", "not-an-array"),
 ]
 
 

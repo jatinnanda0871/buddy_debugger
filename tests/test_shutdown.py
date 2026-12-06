@@ -1,7 +1,7 @@
 """The BrokenResourceError family: a client that dies mid-call.
 
 If the MCP client's own request timeout is shorter than a slow tool call
-(core-dump loads and vsc_launch can legitimately take up to two minutes), it
+(core-dump loads and vsc_session launch can legitimately take up to two minutes), it
 may kill or reconnect the subprocess while the call is still running. The
 server then tries to answer into a transport that is already gone, which
 anyio surfaces as BrokenResourceError -- sometimes bundled with other
@@ -17,10 +17,10 @@ import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
-from gdb_mcp import server as server_module
-from gdb_mcp.server import _is_clean_shutdown, _leaf_exceptions, build_server
-from gdb_mcp.tools import Debugger
-from gdb_mcp.vscode_bridge import VSCodeDebugger
+from buddy_debugger import server as server_module
+from buddy_debugger.server import _is_clean_shutdown, _leaf_exceptions, build_server
+from buddy_debugger.tools import Debugger
+from buddy_debugger.vscode_bridge import VSCodeDebugger
 
 # -- _leaf_exceptions / _is_clean_shutdown -------------------------------
 

@@ -3,11 +3,13 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "gdb-mcp"
+name = "buddy-debugger"
 version = "0.1.0"
 description = "Drive GDB from an AI agent over GDB/MI, via MCP or as a plain library."
 requires-python = ">=3.10"
 license = { text = "MIT" }
+authors = [{ name = "Jatin Nanda" }]
+readme = "README.md"
 # mcp 2.0 removed APIs this server and its tests rely on (e.g.
 # mcp.shared.memory.create_connected_server_and_client_session), so it's
 # excluded. The server handler avoids returning CallToolResult directly
@@ -18,11 +20,16 @@ dependencies = ["mcp>=1.10,<2"]
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
+[project.urls]
+Homepage = "https://github.com/jatinnanda0871/buddy_debugger"
+Repository = "https://github.com/jatinnanda0871/buddy_debugger"
+Issues = "https://github.com/jatinnanda0871/buddy_debugger/issues"
+
 [project.scripts]
-gdb-mcp = "gdb_mcp.server:main"
+buddy-debugger = "buddy_debugger.server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/gdb_mcp"]
+packages = ["src/buddy_debugger"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

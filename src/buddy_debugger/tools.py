@@ -1,6 +1,6 @@
 """The standalone-GDB tool surface, backing the `gdb_*` MCP tools.
 
-Each method maps to one tool in `gdb_mcp.server` and returns JSON-serialisable
+Each method maps to one tool in `buddy_debugger.server` and returns JSON-serialisable
 data, raising ``GdbError`` / ``ValueError`` on failure for the server to turn
 into an error payload.
 """
@@ -37,7 +37,7 @@ RECORD_ACTIONS = {
 }
 
 #: GDB's own `--reverse` flag on the exec commands, valid only while a
-#: process record (gdb_record) is active.
+#: process record (gdb_session operation=record) is active.
 REVERSE_KINDS = {
     "continue": "-exec-continue --reverse",
     "step": "-exec-step --reverse",
@@ -200,8 +200,8 @@ async def describe_stop(stop: StopEvent | None, *, running: bool) -> dict[str, A
         return {
             "state": "running" if running else "unknown",
             "note": (
-                "The inferior is still running. Call gdb_interrupt to halt it, "
-                "or gdb_continue again with a longer timeout."
+                "The inferior is still running. Call gdb_exec(operation='interrupt') "
+                "to halt it, or gdb_exec(operation='continue') again with a longer timeout."
             )
             if running
             else "No stop event was reported.",
@@ -261,7 +261,8 @@ class Debugger:
         session = self.sessions.get(name)
         if session is None or not session.alive:
             raise ValueError(
-                f"No active GDB session named {name!r}. Call gdb_start first."
+                f"No active GDB session named {name!r}. Call "
+                "gdb_session(operation='start') first."
             )
         return session
 
@@ -276,15 +277,15 @@ class Debugger:
     async def _ensure_session(self, name: str) -> GdbSession:
         """Get the session, starting one if it does not exist yet.
 
-        gdb_attach and gdb_load_core read like complete operations -- they name
-        the target themselves -- so requiring a separate gdb_start first is a
-        trap. They open their own session instead.
+        attach and load_core read like complete operations -- they name the
+        target themselves -- so requiring a separate start first is a trap.
+        They open their own session instead.
         """
         existing = self.sessions.get(name)
         if existing is not None and existing.alive:
             return existing
         async with self._lock_for(name):
-            # Re-check: a concurrent gdb_start/gdb_attach for this same name
+            # Re-check: a concurrent start/attach for this same name
             # may have already won the race while we waited for the lock.
             existing = self.sessions.get(name)
             if existing is not None and existing.alive:
@@ -325,7 +326,7 @@ class Debugger:
     ) -> dict[str, Any]:
         """The body of `start`, run while holding `_lock_for(session)`.
 
-        Without the lock, two concurrent gdb_start calls for the same session
+        Without the lock, two concurrent start calls for the same session
         name can both pass the "not already running" check before either
         finishes spawning gdb (spawning is an `await`, so it yields control
         back to the loop) -- the second registration then silently overwrites
@@ -334,7 +335,8 @@ class Debugger:
         existing = self.sessions.get(session)
         if existing is not None and existing.alive:
             raise ValueError(
-                f"Session {session!r} is already running. Call gdb_stop first, "
+                f"Session {session!r} is already running. Call "
+                "gdb_session(operation='stop') first, "
                 "or use a different session name."
             )
 
@@ -447,7 +449,7 @@ class Debugger:
         }
         if gdb.running:
             out["state"] = "running"
-            out["note"] = "Call gdb_interrupt to halt and inspect."
+            out["note"] = "Call gdb_exec(operation='interrupt') to halt and inspect."
             return out
         with contextlib.suppress(GdbError):
             frame = (await gdb.send("-stack-info-frame")).payload.get("frame")
@@ -474,7 +476,9 @@ class Debugger:
     ) -> dict[str, Any]:
         gdb = self.get(session)
         if not gdb.binary:
-            raise ValueError("No binary loaded. Call gdb_start with a binary first.")
+            raise ValueError(
+                "No binary loaded. Call gdb_session(operation='start') with a binary first."
+            )
         if args:
             argstr = args if isinstance(args, str) else " ".join(args)
             await gdb.send(f"-exec-arguments {argstr}")
@@ -528,7 +532,7 @@ class Debugger:
         action: str = "start",
         method: str | None = None,
     ) -> dict[str, Any]:
-        """Start or stop recording execution history, needed for gdb_reverse.
+        """Start or stop recording execution history, needed for `reverse`.
 
         Recording has real overhead and a memory cost that grows with how long
         it runs, so it is opt-in rather than always-on.
@@ -553,9 +557,9 @@ class Debugger:
         count: int = 1,
         timeout: float = DEFAULT_STOP_TIMEOUT,
     ) -> dict[str, Any]:
-        """Run the program backward. Requires gdb_record(action="start") first.
+        """Run the program backward. Requires record(action="start") first.
 
-        Reuses the same stop machinery as gdb_step/gdb_continue -- frame,
+        Reuses the same stop machinery as step/cont -- frame,
         source context, and the locals diff all just work, except now "new"
         is where execution is heading (backward) and "old" is where it just
         was.
@@ -573,7 +577,7 @@ class Debugger:
             except GdbError as exc:
                 raise GdbError(
                     f"{exc} -- reverse execution needs a process record. Call "
-                    "gdb_record(action='start') first.",
+                    "gdb_session(operation='record', action='start') first.",
                     command,
                 ) from exc
             if stop is None or stop.exited:
@@ -980,7 +984,8 @@ class Debugger:
         if not found:
             out["note"] = (
                 "No globals matched. Note that statics are scoped to their file "
-                "-- read one with gdb_eval(\"'file.c'::name\")."
+                "-- read one with gdb_inspect(operation='eval', "
+                "expression=\"'file.c'::name\")."
             )
         return out
 

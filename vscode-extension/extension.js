@@ -1,6 +1,6 @@
 'use strict';
 /**
- * GDB MCP Bridge.
+ * Buddy Debugger Bridge.
  *
  * Publishes the active VS Code debug session over a local HTTP server so an
  * out-of-process AI agent can inspect and drive it via DAP.  This exists
@@ -534,7 +534,7 @@ async function handleRequest(req, res) {
 // ---------------------------------------------------------------------------
 
 function bridgeDir() {
-  return path.join(os.homedir(), '.gdb-mcp', 'bridges');
+  return path.join(os.homedir(), '.buddy-debugger', 'bridges');
 }
 
 function socketPathFor() {
@@ -544,7 +544,7 @@ function socketPathFor() {
     .digest('hex')
     .slice(0, 12);
   // Socket paths are limited to ~104 bytes; keep this short and in /tmp.
-  return path.join(os.tmpdir(), `gdb-mcp-${key}.sock`);
+  return path.join(os.tmpdir(), `buddy-debugger-${key}.sock`);
 }
 
 function writeDiscovery() {
@@ -581,7 +581,7 @@ function removeDiscovery() {
 }
 
 async function startServer() {
-  const config = vscode.workspace.getConfiguration('gdbMcpBridge');
+  const config = vscode.workspace.getConfiguration('buddyDebuggerBridge');
   if (!config.get('enabled', true)) {
     log('bridge disabled by setting');
     return;
@@ -653,8 +653,8 @@ async function stopServer() {
 function updateStatusBar() {
   if (!statusBar) return;
   if (server) {
-    statusBar.text = '$(debug-alt) GDB MCP';
-    statusBar.tooltip = `GDB MCP Bridge listening on ${transport}:${address}`;
+    statusBar.text = '$(debug-alt) Buddy Debugger';
+    statusBar.tooltip = `Buddy Debugger Bridge listening on ${transport}:${address}`;
     statusBar.show();
   } else {
     statusBar.hide();
@@ -666,7 +666,7 @@ function updateStatusBar() {
 // ---------------------------------------------------------------------------
 
 function activate(context) {
-  output = vscode.window.createOutputChannel('GDB MCP Bridge');
+  output = vscode.window.createOutputChannel('Buddy Debugger Bridge');
   context.subscriptions.push(output);
 
   statusBar = vscode.window.createStatusBarItem(
@@ -703,35 +703,35 @@ function activate(context) {
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('gdbMcpBridge.showStatus', () => {
+    vscode.commands.registerCommand('buddyDebuggerBridge.showStatus', () => {
       const where = server ? `${transport}:${address}` : 'not running';
       vscode.window.showInformationMessage(
-        `GDB MCP Bridge: ${where} | sessions: ${sessions.size}`
+        `Buddy Debugger Bridge: ${where} | sessions: ${sessions.size}`
       );
       if (output) output.show();
     })
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('gdbMcpBridge.copyEndpoint', async () => {
+    vscode.commands.registerCommand('buddyDebuggerBridge.copyEndpoint', async () => {
       await vscode.env.clipboard.writeText(
         JSON.stringify({ transport, address, token, discoveryFile }, null, 2)
       );
-      vscode.window.showInformationMessage('GDB MCP Bridge endpoint copied.');
+      vscode.window.showInformationMessage('Buddy Debugger Bridge endpoint copied.');
     })
   );
 
   context.subscriptions.push(
-    vscode.commands.registerCommand('gdbMcpBridge.restart', async () => {
+    vscode.commands.registerCommand('buddyDebuggerBridge.restart', async () => {
       await stopServer();
       await startServer();
-      vscode.window.showInformationMessage('GDB MCP Bridge restarted.');
+      vscode.window.showInformationMessage('Buddy Debugger Bridge restarted.');
     })
   );
 
   startServer().catch((err) => {
     log(`failed to start: ${(err && err.stack) || err}`);
-    vscode.window.showErrorMessage(`GDB MCP Bridge failed to start: ${err}`);
+    vscode.window.showErrorMessage(`Buddy Debugger Bridge failed to start: ${err}`);
   });
 }
 

@@ -1,7 +1,7 @@
 """Editing an existing breakpoint's condition/ignore count in place.
 
 Deleting and recreating a breakpoint to change its condition loses its
-number and accumulated hit count; gdb_modify_breakpoint changes it directly
+number and accumulated hit count; gdb_breakpoint(operation="modify") changes it directly
 via -break-condition / -break-after (verified against real gdb 15.1 -- see
 tests/live/test_live_gdb.py for the real-gdb round trip).
 """
@@ -14,8 +14,8 @@ import sys
 
 import pytest
 
-from gdb_mcp.session import GdbSession
-from gdb_mcp.tools import Debugger
+from buddy_debugger.session import GdbSession
+from buddy_debugger.tools import Debugger
 
 FAKE = os.path.join(os.path.dirname(__file__), "fake_gdb.py")
 
@@ -43,7 +43,7 @@ class FakeGdbSession(GdbSession):
 
 @pytest.fixture
 async def debugger(monkeypatch):
-    import gdb_mcp.tools as tools_module
+    import buddy_debugger.tools as tools_module
 
     monkeypatch.setattr(tools_module, "GdbSession", FakeGdbSession)
     dbg = Debugger(gdb_path=sys.executable)
