@@ -11,13 +11,34 @@ import asyncio
 import contextlib
 import itertools
 import os
+import re
+import shlex
+import subprocess
 from typing import Any
 
+from .guard import bounded_float, bounded_int, mi_quote, single_line
 from .session import GdbError, GdbSession, StopEvent
 
 #: Cap on any single blob of text handed back to the model.
 MAX_TEXT = 12_000
 DEFAULT_STOP_TIMEOUT = 30.0
+
+# Upper bounds on caller-supplied sizes. Each one stops a single request from
+# turning into an effectively endless operation -- a billion single-steps, a
+# multi-gigabyte memory read, a wait that never times out.
+MAX_TIMEOUT = 3600.0
+MAX_STEP_COUNT = 10_000
+MAX_MEMORY_WORDS = 65_536
+MAX_PER_ROW = 64
+MAX_FRAMES = 10_000
+MAX_INSTRUCTIONS = 5_000
+MAX_SOURCE_LINES = 2_000
+MAX_GLOBALS = 10_000
+#: Concurrent gdb processes per Debugger; each one is a real subprocess.
+MAX_SESSIONS = 16
+
+#: `record` methods gdb accepts (`record full`, `record btrace pt`, ...).
+_RECORD_METHOD = re.compile(r"^[a-z][a-z-]*( [a-z][a-z-]*)?$")
 
 STEP_KINDS = {
     "step": "-exec-step",
@@ -245,6 +266,31 @@ async def describe_stop(stop: StopEvent | None, *, running: bool) -> dict[str, A
     return out
 
 
+def _join_args(args: list[str] | str) -> str:
+    """Program arguments for -exec-arguments, as one line.
+
+    A string is passed through as written (the caller chose its quoting). A
+    list means "exactly these argv entries", so each one is quoted: gdb hands
+    the line to a shell on POSIX, where an unquoted space splits an argument
+    and a stray quote makes the program fail to start, and to the C runtime's
+    command-line parser on Windows.
+    """
+    if isinstance(args, str):
+        return single_line(args, "args")
+    if not isinstance(args, (list, tuple)):
+        raise ValueError(f"args must be a list of strings or one string, got {type(args).__name__}")
+    items = [single_line(a, f"args[{i}]") for i, a in enumerate(args)]
+    if os.name == "nt":
+        return subprocess.list2cmdline(items)
+    return " ".join(shlex.quote(a) for a in items)
+
+
+def _breakpoint_number(number: Any) -> int:
+    if isinstance(number, str) and number.strip().isdigit():
+        number = int(number.strip())
+    return bounded_int(number, "number", 1, 2**31 - 1)
+
+
 class Debugger:
     """A registry of named GDB sessions (one 'default' session is enough for
     most workflows; extra names let you hold a core dump and a live process at
@@ -333,6 +379,12 @@ class Debugger:
         the first, leaking an orphaned, untracked gdb subprocess.
         """
         existing = self.sessions.get(session)
+        live = [name for name, s in self.sessions.items() if s.alive and name != session]
+        if len(live) >= MAX_SESSIONS:
+            raise ValueError(
+                f"{len(live)} GDB sessions are already open (the limit is "
+                f"{MAX_SESSIONS}); stop one with gdb_session(operation='stop') first."
+            )
         if existing is not None and existing.alive:
             raise ValueError(
                 f"Session {session!r} is already running. Call "
@@ -369,11 +421,11 @@ class Debugger:
         path = os.path.abspath(os.path.expanduser(binary))
         if not os.path.exists(path):
             raise ValueError(f"Binary not found: {path}")
-        await gdb.send(f'-file-exec-and-symbols "{path}"')
+        await gdb.send(f"-file-exec-and-symbols {mi_quote(path, 'binary')}")
         gdb.binary = path
         out: dict[str, Any] = {"binary": path}
         if args:
-            argstr = args if isinstance(args, str) else " ".join(args)
+            argstr = _join_args(args)
             await gdb.send(f"-exec-arguments {argstr}")
             out["args"] = argstr
         with contextlib.suppress(GdbError):
@@ -384,12 +436,13 @@ class Debugger:
     async def attach(
         self, pid: int, *, binary: str | None = None, session: str = "default"
     ) -> dict[str, Any]:
+        pid = bounded_int(pid, "pid", 1, 2**31 - 1)
         gdb = await self._ensure_session(session)
         if binary:
             await self.load_binary(binary, session=session)
         gdb.drain_stops()
-        await gdb.send(f"-target-attach {int(pid)}", timeout=60)
-        gdb.attached_pid = int(pid)
+        await gdb.send(f"-target-attach {pid}", timeout=60)
+        gdb.attached_pid = pid
         # Attaching stops the process; report where it landed.
         stop = gdb.last_stop or await gdb.wait_for_stop(timeout=5)
         out = {
@@ -405,7 +458,7 @@ class Debugger:
     ) -> dict[str, Any]:
         gdb = await self._ensure_session(session)
         await self.load_binary(binary, session=session)
-        core_path = os.path.abspath(os.path.expanduser(core))
+        core_path = os.path.abspath(os.path.expanduser(single_line(core, "core")))
         if not os.path.exists(core_path):
             raise ValueError(f"Core file not found: {core_path}")
         # No MI command for core files; the CLI one is the supported route.
@@ -475,13 +528,13 @@ class Debugger:
         timeout: float = DEFAULT_STOP_TIMEOUT,
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         if not gdb.binary:
             raise ValueError(
                 "No binary loaded. Call gdb_session(operation='start') with a binary first."
             )
         if args:
-            argstr = args if isinstance(args, str) else " ".join(args)
-            await gdb.send(f"-exec-arguments {argstr}")
+            await gdb.send(f"-exec-arguments {_join_args(args)}")
         command = "-exec-run --start" if stop_at_main else "-exec-run"
         try:
             _result, stop = await gdb.execute(command, stop_timeout=timeout)
@@ -496,6 +549,7 @@ class Debugger:
         self, *, session: str = "default", timeout: float = DEFAULT_STOP_TIMEOUT
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         _result, stop = await gdb.execute("-exec-continue", stop_timeout=timeout)
         return await self._exec_result(gdb, stop)
 
@@ -513,8 +567,10 @@ class Debugger:
                 f"Unknown step kind {kind!r}. Use one of: {', '.join(sorted(STEP_KINDS))}"
             )
         command = STEP_KINDS[kind]
+        count = bounded_int(count, "count", 1, MAX_STEP_COUNT)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         stop: StopEvent | None = None
-        for _ in range(max(1, int(count))):
+        for _ in range(count):
             _result, stop = await gdb.execute(command, stop_timeout=timeout)
             if stop is None or stop.exited:
                 break
@@ -545,6 +601,10 @@ class Debugger:
             raise ValueError(f"action must be one of: {', '.join(sorted(RECORD_ACTIONS))}")
         command = RECORD_ACTIONS[action]
         if action == "start" and method:
+            if not isinstance(method, str) or len(method) > 32 or not _RECORD_METHOD.match(method):
+                raise ValueError(
+                    f"method must be a record method such as 'full' or 'btrace pt', got {method!r}"
+                )
             command += f" {method}"
         await gdb.console(command, timeout=30)
         return {"recording": action == "start", "method": method if action == "start" else None}
@@ -570,8 +630,10 @@ class Debugger:
                 f"Unknown reverse kind {kind!r}. Use one of: {', '.join(sorted(REVERSE_KINDS))}"
             )
         command = REVERSE_KINDS[kind]
+        count = bounded_int(count, "count", 1, MAX_STEP_COUNT)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         stop: StopEvent | None = None
-        for _ in range(max(1, int(count))):
+        for _ in range(count):
             try:
                 _result, stop = await gdb.execute(command, stop_timeout=timeout)
             except GdbError as exc:
@@ -661,10 +723,10 @@ class Debugger:
         if pending:
             parts.append("-f")
         if condition:
-            parts.append(f'-c "{condition}"')
+            parts.append(f"-c {mi_quote(condition, 'condition')}")
         if ignore_count:
-            parts.append(f"-i {int(ignore_count)}")
-        parts.append(location)
+            parts.append(f"-i {bounded_int(ignore_count, 'ignore_count', 0, 2**31 - 1)}")
+        parts.append(mi_quote(location, "location"))
         result = await gdb.send(" ".join(parts))
         bkpt = result.payload.get("bkpt", {})
         return {"breakpoint": bkpt}
@@ -676,7 +738,8 @@ class Debugger:
         flag = {"write": "", "read": "-r", "access": "-a"}.get(kind)
         if flag is None:
             raise ValueError("kind must be one of: write, read, access")
-        result = await gdb.send(f"-break-watch {flag} {expression}".replace("  ", " "))
+        quoted = mi_quote(expression, "expression")
+        result = await gdb.send(f"-break-watch {flag} {quoted}".replace("  ", " "))
         return {"watchpoint": result.payload}
 
     async def list_breakpoints(self, *, session: str = "default") -> dict[str, Any]:
@@ -689,6 +752,7 @@ class Debugger:
         self, number: int | str, *, session: str = "default"
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        number = _breakpoint_number(number)
         await gdb.send(f"-break-delete {number}")
         return {"deleted": number}
 
@@ -696,6 +760,7 @@ class Debugger:
         self, number: int | str, *, enabled: bool = True, session: str = "default"
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        number = _breakpoint_number(number)
         verb = "-break-enable" if enabled else "-break-disable"
         await gdb.send(f"{verb} {number}")
         return {"breakpoint": number, "enabled": enabled}
@@ -720,10 +785,16 @@ class Debugger:
             raise ValueError(
                 "Pass condition and/or ignore_count -- nothing to change otherwise."
             )
+        number = _breakpoint_number(number)
         if condition is not None:
-            await gdb.send(f"-break-condition {int(number)} {condition}".rstrip())
+            # Quoted, so a string literal in the condition survives MI's
+            # argument parsing; an empty condition clears it instead.
+            condition = single_line(condition, "condition")
+            quoted = mi_quote(condition, "condition") if condition.strip() else ""
+            await gdb.send(f"-break-condition {number} {quoted}".rstrip())
         if ignore_count is not None:
-            await gdb.send(f"-break-after {int(number)} {int(ignore_count)}")
+            ignore_count = bounded_int(ignore_count, "ignore_count", 0, 2**31 - 1)
+            await gdb.send(f"-break-after {number} {ignore_count}")
 
         result = await gdb.send("-break-list")
         table = result.payload.get("BreakpointTable", {})
@@ -743,8 +814,13 @@ class Debugger:
         thread: int | None = None,
     ) -> dict[str, Any]:
         gdb = self.get(session)
-        thread_arg = f" --thread {thread}" if thread is not None else ""
-        result = await gdb.send(f"-stack-list-frames{thread_arg} 0 {max(0, limit - 1)}")
+        limit = bounded_int(limit, "limit", 1, MAX_FRAMES)
+        thread_arg = (
+            f" --thread {bounded_int(thread, 'thread_id', 0, 2**31 - 1)}"
+            if thread is not None
+            else ""
+        )
+        result = await gdb.send(f"-stack-list-frames{thread_arg} 0 {limit - 1}")
         frames = _as_list(result.payload.get("stack"))
         out: dict[str, Any] = {"frames": frames, "frame_count": len(frames)}
         if full:
@@ -758,7 +834,8 @@ class Debugger:
         self, level: int, *, session: str = "default"
     ) -> dict[str, Any]:
         gdb = self.get(session)
-        await gdb.send(f"-stack-select-frame {int(level)}")
+        level = bounded_int(level, "level", 0, 2**31 - 1)
+        await gdb.send(f"-stack-select-frame {level}")
         info = await gdb.send("-stack-info-frame")
         frame = info.payload.get("frame", {})
         variables = await gdb.send("-stack-list-variables --simple-values")
@@ -788,11 +865,18 @@ class Debugger:
         code inside the live process.
         """
         gdb = self.get(session)
-        escaped = expression.replace("\\", "\\\\").replace('"', '\\"')
+        quoted = mi_quote(expression, "expression")
         if allow_function_calls:
-            await gdb.send("-gdb-set may-call-functions on", raise_on_error=False)
+            # The on/evaluate/off sequence must not interleave with another
+            # evaluate, or that one would run with function calls allowed
+            # without having asked for it.
+            async with gdb.eval_lock:
+                return await self._evaluate_with_calls(gdb, expression, quoted)
         try:
-            result = await gdb.send(f'-data-evaluate-expression "{escaped}"')
+            # Plain evaluates take the lock too -- they are exactly the ones
+            # that must never land inside another call's "on" window.
+            async with gdb.eval_lock:
+                result = await gdb.send(f"-data-evaluate-expression {quoted}")
         except GdbError as exc:
             if "may-call-functions" in str(exc) or "not allowed" in str(exc).lower():
                 raise GdbError(
@@ -801,9 +885,20 @@ class Debugger:
                     "is acceptable on this target."
                 ) from exc
             raise
+        return {
+            "expression": expression,
+            "value": truncate(str(result.payload.get("value", "")), 8000),
+        }
+
+    async def _evaluate_with_calls(
+        self, gdb: GdbSession, expression: str, quoted: str
+    ) -> dict[str, Any]:
+        """evaluate() with inferior calls allowed; caller holds gdb.eval_lock."""
+        await gdb.send("-gdb-set may-call-functions on", raise_on_error=False)
+        try:
+            result = await gdb.send(f"-data-evaluate-expression {quoted}")
         finally:
-            if allow_function_calls:
-                await gdb.send("-gdb-set may-call-functions off", raise_on_error=False)
+            await gdb.send("-gdb-set may-call-functions off", raise_on_error=False)
         return {
             "expression": expression,
             "value": truncate(str(result.payload.get("value", "")), 8000),
@@ -821,7 +916,8 @@ class Debugger:
         self, thread_id: int, *, session: str = "default"
     ) -> dict[str, Any]:
         gdb = self.get(session)
-        await gdb.send(f"-thread-select {int(thread_id)}")
+        thread_id = bounded_int(thread_id, "thread_id", 0, 2**31 - 1)
+        await gdb.send(f"-thread-select {thread_id}")
         return await self.status(session=session)
 
     async def registers(
@@ -868,16 +964,22 @@ class Debugger:
                 f"word_size must be one of {WORD_SIZES} "
                 "(4 = word, 8 = giant word, as in GDB's x/ sizes)"
             )
-        count = max(1, int(count))
-        cols = int(per_row or _COLS_BY_WORD_SIZE.get(word_size, 4))
+        count = bounded_int(count, "count", 1, MAX_MEMORY_WORDS)
+        cols = (
+            bounded_int(per_row, "per_row", 1, MAX_PER_ROW)
+            if per_row is not None
+            else _COLS_BY_WORD_SIZE.get(word_size, 4)
+        )
         rows = (count + cols - 1) // cols
 
-        command = f"-data-read-memory {address} x {word_size} {rows} {cols}"
+        quoted = mi_quote(address, "address")
+        command = f"-data-read-memory {quoted} x {word_size} {rows} {cols}"
         if as_char:
             # GDB wants the literal replacement character here, not its ASCII
             # code: passing "46" makes every unprintable byte render as '4'.
             command += " ."
-        result = await gdb.send(command)
+        async with gdb.eval_lock:  # the address is an expression, too
+            result = await gdb.send(command)
         payload = result.payload
 
         parsed_rows = []
@@ -923,10 +1025,11 @@ class Debugger:
         strongly recommended.
         """
         gdb = self.get(session)
+        limit = bounded_int(limit, "max_results", 1, MAX_GLOBALS)
         command = "-symbol-info-variables"
         if pattern:
-            command += f' --name "{pattern}"'
-        command += f" --max-results {int(limit)}"
+            command += f" --name {mi_quote(pattern, 'pattern')}"
+        command += f" --max-results {limit}"
 
         try:
             result = await gdb.send(command, timeout=120)
@@ -998,17 +1101,19 @@ class Debugger:
         with_source: bool = True,
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        count = bounded_int(count, "instruction_count", 1, MAX_INSTRUCTIONS)
         mode = 5 if with_source else 0
         # GDB requires an explicit location: the bare `-data-disassemble -- N`
         # form is rejected outright ("Usage: -f | -s/-e | -a"). `-a` covers the
         # function containing an address, which is what a caller means by
         # "disassemble here".
         target = location or "$pc"
+        quoted = mi_quote(target, "location")
         try:
-            result = await gdb.send(f"-data-disassemble -a {target} -- {mode}")
+            result = await gdb.send(f"-data-disassemble -a {quoted} -- {mode}")
         except GdbError:
             # mode 5 (source + opcodes) needs GDB >= 7.11; retry plainly.
-            result = await gdb.send(f"-data-disassemble -a {target} -- 0")
+            result = await gdb.send(f"-data-disassemble -a {quoted} -- 0")
 
         # With source interleaving GDB returns groups of instructions keyed by
         # source line, not a flat list. Flatten it: otherwise the shape changes
@@ -1040,8 +1145,9 @@ class Debugger:
         lines: int = 20,
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        lines = bounded_int(lines, "lines", 1, MAX_SOURCE_LINES)
         if location:
-            output = await gdb.console(f"list {location}")
+            output = await gdb.console(f"list {single_line(location, 'location')}")
         else:
             frame = (await gdb.send("-stack-info-frame")).payload.get("frame", {})
             ctx = await asyncio.to_thread(
@@ -1075,6 +1181,7 @@ class Debugger:
     ) -> dict[str, Any]:
         """Escape hatch: run an arbitrary GDB CLI command."""
         gdb = self.get(session)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         output = await gdb.console(command, timeout=timeout)
         return {"command": command, "output": truncate(output)}
 

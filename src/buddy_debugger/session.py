@@ -22,9 +22,20 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import mi
+from .guard import check_console_command
 from .mi import MIRecord
 
 IS_POSIX = os.name == "posix"
+
+#: Longest single MI line held in full. asyncio's own readline() stops at 64
+#: KiB and *throws the line away*, which loses the result record of a large
+#: memory dump or symbol listing -- the command then just never answers.
+MAX_MI_LINE = 64 * 1024 * 1024
+
+#: Stop events kept for waiters that registered a cursor before they arrived.
+_STOP_HISTORY = 64
+#: How much of gdb's stderr to keep for diagnostics.
+STDERR_TAIL = 16 * 1024
 
 #: Settings applied to every session.  `pagination off` is not optional: with
 #: it on, GDB blocks forever on "---Type <return> to continue---".
@@ -113,14 +124,32 @@ class GdbSession:
 
         self.proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        #: The last few KiB gdb wrote to stderr, kept for error messages.
+        self._stderr_tail: deque[bytes] = deque()
+        self._stderr_tail_len = 0
         self._token = 0
         self._pending: dict[int, asyncio.Future[MIRecord]] = {}
         self._cmd_lock = asyncio.Lock()
+        #: The command currently holding _cmd_lock, for "busy" errors.
+        self._busy_with: str | None = None
+        #: Held across `may-call-functions on` / evaluate / `off` so a
+        #: concurrent evaluate never runs inside another's window.
+        self.eval_lock = asyncio.Lock()
         self._stream: list[MIRecord] = []
         self._ready = asyncio.Event()
         self._exited = asyncio.Event()
 
-        self._stops: asyncio.Queue[StopEvent] = asyncio.Queue()
+        # Stops are broadcast, not queued: every waiter remembers the sequence
+        # number it started from and takes the first stop after it. With a
+        # queue, a `continue` the client already gave up on would still be
+        # waiting and would *steal* the stop a later `interrupt` or `step`
+        # produced, leaving that call to time out on a halted program.
+        self._stop_seq = 0
+        self._stop_cursor = 0
+        self._stop_history: deque[tuple[int, StopEvent]] = deque(maxlen=_STOP_HISTORY)
+        self._stop_signal = asyncio.Event()
+        self._eof = False
         self.running = False
         self.last_stop: StopEvent | None = None
 
@@ -147,7 +176,7 @@ class GdbSession:
 
     @property
     def alive(self) -> bool:
-        return self.proc is not None and self.proc.returncode is None
+        return self.proc is not None and self.proc.returncode is None and not self._eof
 
     async def start(self) -> None:
         if shutil.which(self.gdb_path) is None and not os.path.isabs(self.gdb_path):
@@ -174,6 +203,11 @@ class GdbSession:
         if not self.use_init_file:
             argv.append("-nx")
 
+        # A retry (mi3 -> mi2) reuses this object after tearing the first
+        # process down; start it from a clean slate.
+        self._eof = False
+        self._ready.clear()
+        self._exited.clear()
         self._open_pty()
         try:
             self.proc = await asyncio.create_subprocess_exec(
@@ -303,34 +337,118 @@ class GdbSession:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._reader_task
             self._reader_task = None
+        if self._stderr_task is not None:
+            self._stderr_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._stderr_task
+            self._stderr_task = None
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(GdbStartupError("gdb session closed"))
         self._pending.clear()
         self._close_pty()
+        self._eof = True
         self._exited.set()
+        self._wake_stop_waiters()
 
     # -- reader -------------------------------------------------------------
 
+    async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Keep gdb's stderr pipe empty.
+
+        Nothing else reads it, and once the OS pipe buffer (64 KiB on Linux,
+        less on Windows) fills, gdb blocks in write() and never answers again.
+        gdb's own warnings can fill it over a long session; on Windows, where
+        the inferior has no pty, the program's stderr lands here too.
+        """
+        with contextlib.suppress(Exception):
+            while True:
+                chunk = await stream.read(1 << 16)
+                if not chunk:
+                    return
+                self._stderr_tail.append(chunk)
+                self._stderr_tail_len += len(chunk)
+                while self._stderr_tail_len > STDERR_TAIL and len(self._stderr_tail) > 1:
+                    self._stderr_tail_len -= len(self._stderr_tail.popleft())
+
+    def stderr_tail(self) -> str:
+        """What gdb last wrote to stderr, for diagnostics."""
+        return b"".join(self._stderr_tail)[-STDERR_TAIL:].decode("utf-8", "replace")
+
     async def _read_loop(self) -> None:
         assert self.proc is not None and self.proc.stdout is not None
+        if self.proc.stderr is not None and self._stderr_task is None:
+            self._stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))
         stdout = self.proc.stdout
-        while True:
-            try:
-                raw = await stdout.readline()
-            except (asyncio.LimitOverrunError, ValueError):
-                # Pathologically long line; skip it rather than dying.
-                continue
-            if not raw:
-                break
-            line = raw.decode("utf-8", "replace")
-            record = mi.parse_line(line)
-            if record is None:
-                continue
+        buffer = bytearray()
+        discarding = False
+        try:
+            while True:
+                chunk = await stdout.read(1 << 16)
+                if not chunk:
+                    break
+                buffer += chunk
+                while True:
+                    newline = buffer.find(b"\n")
+                    if newline < 0:
+                        break
+                    raw = bytes(buffer[: newline + 1])
+                    del buffer[: newline + 1]
+                    if discarding:
+                        # Tail of an oversized line already reported.
+                        discarding = False
+                        continue
+                    self._handle_line(raw)
+                if len(buffer) > MAX_MI_LINE and not discarding:
+                    self._fail_oversized(bytes(buffer[:64]))
+                    buffer.clear()
+                    discarding = True
+                elif discarding:
+                    buffer.clear()
+        finally:
+            self.running = False
+            self._eof = True
+            # gdb is gone: nothing will ever answer the commands in flight,
+            # so fail them now instead of letting each sit out its timeout.
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(
+                        GdbStartupError("gdb exited before answering this command")
+                    )
+            self._pending.clear()
+            self._exited.set()
+            self._ready.set()
+            self._wake_stop_waiters()
+
+    def _handle_line(self, raw: bytes) -> None:
+        text = raw.decode("utf-8", "replace")
+        record = mi.parse_line(text)
+        if record is not None:
             self._dispatch(record)
-        self.running = False
-        self._exited.set()
-        self._ready.set()
+        else:
+            # Not valid MI. Usually stray inferior output, but if it is the
+            # result record a command is waiting for, dropping it would leave
+            # that command to sit out its whole timeout.
+            self._fail_token(
+                text,
+                f"gdb answered with a record that could not be parsed: {text[:200]!r}",
+            )
+
+    def _fail_oversized(self, head: bytes) -> None:
+        """A line beyond MAX_MI_LINE: fail the command it answers, if any."""
+        self._fail_token(
+            head.decode("utf-8", "replace"),
+            f"gdb's answer was larger than {MAX_MI_LINE // (1024 * 1024)} MiB; "
+            "ask for less (a smaller count, a narrower pattern).",
+        )
+
+    def _fail_token(self, text: str, message: str) -> None:
+        """If text starts like `TOKEN^`, fail that pending command with message."""
+        digits = len(text) - len(text.lstrip("0123456789"))
+        if digits and text[digits : digits + 1] == "^":
+            fut = self._pending.pop(int(text[:digits]), None)
+            if fut is not None and not fut.done():
+                fut.set_exception(GdbError(message))
 
     def _dispatch(self, record: MIRecord) -> None:
         kind = record.kind
@@ -374,7 +492,9 @@ class GdbSession:
                     console=self._peek_console(),
                 )
                 self.last_stop = event
-                self._stops.put_nowait(event)
+                self._stop_seq += 1
+                self._stop_history.append((self._stop_seq, event))
+                self._wake_stop_waiters()
             return
 
         if kind == mi.NOTIFY:
@@ -394,10 +514,41 @@ class GdbSession:
     # -- commands -----------------------------------------------------------
 
     async def _raw_write(self, command: str) -> None:
-        if self.proc is None or self.proc.stdin is None:
+        if self.proc is None or self.proc.stdin is None or self._eof:
             raise GdbStartupError("gdb is not running")
-        self.proc.stdin.write((command + "\n").encode("utf-8"))
-        await self.proc.stdin.drain()
+        try:
+            self.proc.stdin.write((command + "\n").encode("utf-8"))
+            await self.proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            raise GdbStartupError(f"gdb is not running (its input is closed: {exc})") from exc
+
+    async def _acquire_command_lock(self, timeout: float) -> bool:
+        """Take _cmd_lock within `timeout` seconds; False if it stayed busy.
+
+        Written out rather than wait_for(lock.acquire()): on older Pythons
+        that can cancel an acquire that already succeeded and leak the lock,
+        and a leaked lock is a session that never answers again.
+        """
+        if not self._cmd_lock.locked():
+            await self._cmd_lock.acquire()
+            return True
+        acquire = asyncio.ensure_future(self._cmd_lock.acquire())
+        try:
+            done, _ = await asyncio.wait({acquire}, timeout=timeout)
+        except BaseException:
+            # Cancelled while waiting: never leave a stray acquire behind.
+            if not acquire.cancel() and not acquire.cancelled() and acquire.exception() is None:
+                self._cmd_lock.release()
+            raise
+        if done:
+            return True
+        if acquire.cancel():
+            with contextlib.suppress(asyncio.CancelledError):
+                await acquire
+            if acquire.cancelled():
+                return False
+        # It won the race against the cancel: we hold the lock after all.
+        return True
 
     async def send(
         self,
@@ -410,16 +561,29 @@ class GdbSession:
         if not self.alive:
             raise GdbStartupError("gdb is not running")
 
-        async with self._cmd_lock:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        # The timeout covers waiting for the command lock too: otherwise one
+        # slow command (a `shell sleep`, a huge `info`) would hold up every
+        # later call -- status, interrupt, stop -- with no bound at all.
+        if not await self._acquire_command_lock(timeout):
+            raise asyncio.TimeoutError(
+                f"gdb is still busy with {self._busy_with!r}, so {command!r} "
+                f"was not sent within {timeout}s. Interrupt or stop the session "
+                "if that command is stuck."
+            )
+        try:
+            self._busy_with = command
             self._token += 1
             token = self._token
-            loop = asyncio.get_running_loop()
             fut: asyncio.Future[MIRecord] = loop.create_future()
             self._pending[token] = fut
             self._stream.clear()
             try:
                 await self._raw_write(f"{token}{command}")
-                record = await asyncio.wait_for(fut, timeout=timeout)
+                record = await asyncio.wait_for(
+                    fut, timeout=max(0.0, deadline - loop.time())
+                )
             except asyncio.TimeoutError:
                 self._pending.pop(token, None)
                 raise asyncio.TimeoutError(
@@ -428,6 +592,9 @@ class GdbSession:
             finally:
                 self._pending.pop(token, None)
             console, log = self._take_stream()
+        finally:
+            self._busy_with = None
+            self._cmd_lock.release()
 
         result = CommandResult(record=record, console=console, log=log)
         if raise_on_error and record.is_error:
@@ -435,22 +602,74 @@ class GdbSession:
         return result
 
     async def console(self, command: str, *, timeout: float = 30.0) -> str:
-        """Run a plain CLI command and return its console output."""
+        """Run a plain CLI command and return its console output.
+
+        Commands that would leave GDB reading a multi-line block from stdin
+        are refused up front (see guard.check_console_command). If one slips
+        through anyway and the command times out, `end` is written to close
+        any block GDB may be sitting in -- harmless at the top level, where
+        GDB just reports that `end` is out of place.
+        """
+        check_console_command(command)
         escaped = command.replace("\\", "\\\\").replace('"', '\\"')
-        result = await self.send(f'-interpreter-exec console "{escaped}"', timeout=timeout)
+        try:
+            result = await self.send(
+                f'-interpreter-exec console "{escaped}"', timeout=timeout
+            )
+        except asyncio.TimeoutError as exc:
+            with contextlib.suppress(GdbStartupError):
+                for _ in range(3):
+                    await self._raw_write("end")
+            raise asyncio.TimeoutError(
+                f"{exc}. If the command was waiting for more input, it has been "
+                "closed with 'end'; if gdb stays unresponsive, stop and restart "
+                "the session."
+            ) from None
         return result.console
 
-    def drain_stops(self) -> None:
-        """Discard buffered stop events so the next wait sees only new ones."""
-        while not self._stops.empty():
-            with contextlib.suppress(asyncio.QueueEmpty):
-                self._stops.get_nowait()
+    # -- stops ----------------------------------------------------------------
 
-    async def wait_for_stop(self, timeout: float) -> StopEvent | None:
-        try:
-            return await asyncio.wait_for(self._stops.get(), timeout=timeout)
-        except asyncio.TimeoutError:
-            return None
+    def _wake_stop_waiters(self) -> None:
+        signal_, self._stop_signal = self._stop_signal, asyncio.Event()
+        signal_.set()
+
+    def stop_cursor(self) -> int:
+        """The sequence number of the latest stop; pass it to wait_for_stop(after=...)."""
+        return self._stop_seq
+
+    def drain_stops(self) -> None:
+        """Forget stops seen so far, so the next wait_for_stop() sees only new ones."""
+        self._stop_cursor = self._stop_seq
+
+    async def wait_for_stop(
+        self, timeout: float, *, after: int | None = None
+    ) -> StopEvent | None:
+        """The first stop with a sequence number above `after`, or None.
+
+        Without `after` this continues from the session's own cursor (as
+        advanced by drain_stops() and by earlier waits), i.e. the next stop
+        not yet handed out. Returns None on timeout or when gdb has exited.
+        """
+        shared = after is None
+        cursor = self._stop_cursor if shared else after
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
+        while True:
+            for seq, event in self._stop_history:
+                if seq > cursor:
+                    if shared:
+                        self._stop_cursor = max(self._stop_cursor, seq)
+                    return event
+            if self._eof:
+                return None
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            signal_ = self._stop_signal
+            try:
+                await asyncio.wait_for(signal_.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return None
 
     async def execute(
         self,
@@ -466,21 +685,30 @@ class GdbSession:
         `interrupt`, not pretend the program stopped.
         """
         self.drain_stops()
+        after = self.stop_cursor()
         result = await self.send(command, timeout=command_timeout)
         if result.message not in ("running", "done"):
             return result, None
-        stop = await self.wait_for_stop(stop_timeout)
+        stop = await self.wait_for_stop(stop_timeout, after=after)
+        self._stop_cursor = max(self._stop_cursor, self._stop_seq if stop else after)
+        if stop is None and self._eof:
+            raise GdbStartupError("gdb exited while waiting for the program to stop")
         return result, stop
 
     async def interrupt(self, *, timeout: float = 10.0) -> StopEvent | None:
         """Halt a running inferior (SIGINT via MI, with a POSIX fallback)."""
         if not self.running:
             return self.last_stop
-        self.drain_stops()
+        after = self.stop_cursor()
         try:
             await self.send("-exec-interrupt --all", timeout=timeout)
         except GdbError:
             if IS_POSIX and self.attached_pid:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(self.attached_pid, signal.SIGINT)
-        return await self.wait_for_stop(timeout)
+        stop = await self.wait_for_stop(timeout, after=after)
+        if stop is None and not self.running:
+            # The stop raced ahead of us (e.g. a breakpoint hit just before
+            # the interrupt landed): the program is halted all the same.
+            return self.last_stop
+        return stop

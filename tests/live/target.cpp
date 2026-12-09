@@ -12,6 +12,9 @@ struct Header {
 int g_connection_count = 17;          // 0x11 once output-radix is 16
 char g_hostname[32] = "prod-db-01";
 static int g_retries = 3;
+// Large and mapped (bss), so the biggest allowed memory read has real
+// memory behind it. Not g_-prefixed: the globals tests count those.
+char big_buffer_for_tests[1 << 20];
 uint64_t g_table[4] = {0x1111111111111111ULL, 0x2222222222222222ULL,
                        0x3333333333333333ULL, 0x4444444444444444ULL};
 

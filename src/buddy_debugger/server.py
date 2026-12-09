@@ -20,16 +20,20 @@ name and field names too (`step`, `finish`, `program_output`, `address`, ...).
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import sys
 import traceback
 from typing import Any
 
+import anyio
+
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import TextContent, Tool
 
+from .guard import reject_non_finite
 from .session import GdbError, GdbStartupError
 from .tools import Debugger
 from .vscode_bridge import BridgeError, VSCodeDebugger
@@ -96,6 +100,123 @@ def _dispatch_tool(
     )
 
 
+def _real_cancellation(exc: BaseException) -> bool:
+    """True if `exc` is this task being cancelled, not a stray CancelledError.
+
+    A CancelledError can also *escape* from awaited code -- a future that
+    something else cancelled, a helper task torn down -- without anyone
+    cancelling the tool call itself. Letting that one propagate kills the
+    server's task group, i.e. the whole MCP session, for what is really one
+    failed request. Python 3.11+ can tell the two apart; on 3.10 there is no
+    way to, so treat it as real and let it propagate.
+    """
+    if not isinstance(exc, asyncio.CancelledError):
+        return False
+    task = asyncio.current_task()
+    cancelling = getattr(task, "cancelling", None)
+    return cancelling is None or task is None or cancelling() > 0
+
+
+#: Longest error message handed back; an exception can carry megabytes.
+MAX_ERROR_TEXT = 8_000
+
+
+def _text(exc: BaseException) -> str:
+    """str(exc), even when its __str__ is broken, cut to MAX_ERROR_TEXT."""
+    try:
+        text = str(exc)
+    except Exception:  # noqa: BLE001 -- a message we cannot render is still an error
+        text = f"<{type(exc).__name__} with an unprintable message>"
+    if len(text) > MAX_ERROR_TEXT:
+        text = text[:MAX_ERROR_TEXT] + f"... ({len(text) - MAX_ERROR_TEXT} more characters)"
+    return text
+
+
+def _describe_failure(name: str, exc: BaseException) -> dict[str, Any]:
+    """The error payload for an exception no handler anticipated."""
+    kind = type(exc).__name__
+    detail = _text(exc) or kind
+    if isinstance(exc, NotImplementedError):
+        message = (
+            f"{name} asked for something that is not implemented here: {detail}"
+        )
+    else:
+        message = f"{name} failed unexpectedly ({kind}): {detail}"
+    return {
+        "error": message,
+        "tool": name,
+        "type": kind,
+        "hint": "Only this call failed; the debugger server is still running.",
+    }
+
+
+_JSON_TYPES: dict[str, tuple[type, ...]] = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list,),
+    "object": (dict,),
+}
+
+#: Session names are dictionary keys echoed back in results; keep them sane.
+MAX_SESSION_NAME = 128
+
+
+def _type_ok(value: Any, spec: dict[str, Any]) -> bool:
+    expected = spec.get("type")
+    if expected is None:
+        return True
+    if isinstance(value, bool) and expected != "boolean":
+        return False  # bool is an int subclass; true is not a count
+    if expected == "integer" and isinstance(value, float):
+        return value.is_integer()
+    return isinstance(value, _JSON_TYPES.get(expected, (object,)))
+
+
+def _check_arguments(tool: Tool, args: dict[str, Any]) -> None:
+    """Type-check arguments against the tool's own schema, in place.
+
+    mcp>=1.11 validates against inputSchema before calling us; mcp 1.10 does
+    not, and there a wrong-typed value used to flow straight through --
+    `wait_for_stop: "false"` is truthy, so it would wait. Checking here makes
+    both SDK lines behave the same. A null for an optional field means
+    "not given", which is how many clients spell an omitted argument.
+    """
+    properties = tool.inputSchema.get("properties", {})
+    for key in [k for k, v in args.items() if v is None and k != "operation"]:
+        del args[key]
+    for key, value in args.items():
+        spec = properties.get(key)
+        if spec is None:
+            continue  # the operation's own signature rejects it, by name
+        if not _type_ok(value, spec):
+            raise ValueError(
+                f"{key} must be of type {spec.get('type')}, got {type(value).__name__}"
+            )
+        if "enum" in spec and value not in spec["enum"]:
+            choices = ", ".join(repr(c) for c in spec["enum"])
+            raise ValueError(f"{key} must be one of {choices}; got {value!r}"[:300])
+        items = spec.get("items")
+        if isinstance(value, list) and isinstance(items, dict):
+            for i, item in enumerate(value):
+                if not _type_ok(item, items):
+                    raise ValueError(
+                        f"{key}[{i}] must be of type {items.get('type')}, "
+                        f"got {type(item).__name__}"
+                    )
+
+
+def _session_name(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("session must be a non-empty string")
+    if len(value) > MAX_SESSION_NAME or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(
+            f"session must be a single-line name of at most {MAX_SESSION_NAME} characters"
+        )
+    return value
+
+
 def _pop_operation(name: str, args: dict[str, Any]) -> str:
     """Pull `operation` out of the call args.
 
@@ -107,6 +228,10 @@ def _pop_operation(name: str, args: dict[str, Any]) -> str:
     operation = args.pop("operation", None)
     if not operation:
         raise ValueError(f"{name}: 'operation' is required")
+    if not isinstance(operation, str):
+        raise ValueError(
+            f"{name}: 'operation' must be a string, got {type(operation).__name__}"
+        )
     return operation
 
 
@@ -948,35 +1073,103 @@ def build_server(
         hex_output=os.environ.get(ENV_VSCODE_HEX, "1") != "0",
     )
     exposed = select_tools(os.environ.get(ENV_TOOLS, "all"))
+    exposed_by_name = {tool.name: tool for tool in exposed}
+    exposed_names = set(exposed_by_name)
     server: Server = Server("buddy-debugger")
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
         return exposed
 
+    #: Tool calls in progress, by JSON-RPC request id, so a client's
+    #: notifications/cancelled can stop exactly that call (see
+    #: cancel_request below and _intercept_cancellations).
+    in_flight: dict[str, asyncio.Task[list[TextContent]]] = {}
+    cancelled_by_client: set[str] = set()
+
+    def cancel_request(request_id: Any) -> bool:
+        """Cancel the tool call with this JSON-RPC id; False if none is running."""
+        key = str(request_id)
+        task = in_flight.get(key)
+        if task is None or task.done():
+            return False
+        cancelled_by_client.add(key)
+        task.cancel()
+        return True
+
+    server.cancel_request = cancel_request  # type: ignore[attr-defined]
+
     @server.call_tool()
     async def call_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
-        args = dict(arguments or {})
         try:
+            request_id: str | None = str(server.request_context.request_id)
+        except LookupError:
+            request_id = None
+        # The tool runs as its own task so a client cancellation can stop
+        # exactly this call without cancelling the SDK's request handling.
+        work = asyncio.ensure_future(run_tool(name, arguments))
+        if request_id is not None:
+            in_flight[request_id] = work
+        try:
+            return await work
+        except asyncio.CancelledError:
+            if request_id is not None and request_id in cancelled_by_client and work.cancelled():
+                raise RuntimeError(
+                    json.dumps({"error": "cancelled by the client", "tool": name}, indent=2)
+                ) from None
+            work.cancel()  # we are being cancelled ourselves: take the work with us
+            raise
+        except BaseException:
+            work.cancel()
+            raise
+        finally:
+            if request_id is not None:
+                cancelled_by_client.discard(request_id)
+                if in_flight.get(request_id) is work:
+                    del in_flight[request_id]
+
+    async def run_tool(name: str, arguments: dict[str, Any]) -> list[TextContent]:
+        # Every failure below becomes an error *result* for this one call. The
+        # one thing that must never happen is an exception escaping into the
+        # SDK's task group: that ends the MCP session for every later call.
+        try:
+            if name not in exposed_names:
+                raise ValueError(
+                    f"Unknown tool: {name!r}. Available: {', '.join(sorted(exposed_names))}"
+                )
+            if arguments is not None and not isinstance(arguments, dict):
+                raise ValueError(
+                    f"arguments must be an object, got {type(arguments).__name__}"
+                )
+            args = dict(arguments or {})
+            reject_non_finite(args)
+            _check_arguments(exposed_by_name[name], args)
             if name.startswith("vsc_"):
                 result = await _dispatch_vsc(vsc, name, args)
             else:
-                session = args.pop("session", "default")
+                session = _session_name(args.pop("session", "default"))
                 result = await _dispatch_gdb(dbg, name, session, args)
+            text = json.dumps(result, indent=2, default=str)
         except BridgeError as exc:
-            error = {"error": str(exc), "tool": name}
+            error = {"error": _text(exc), "tool": name}
         except (GdbError, GdbStartupError, ValueError) as exc:
-            error = {"error": str(exc), "tool": name}
+            error = {"error": _text(exc), "tool": name}
         except TypeError as exc:
-            error = {"error": f"bad arguments for {name}: {exc}", "tool": name}
+            error = {"error": f"bad arguments for {name}: {_text(exc)}", "tool": name}
         except asyncio.TimeoutError as exc:
             error = {
-                "error": f"timed out: {exc}",
+                "error": f"timed out: {_text(exc)}",
                 "tool": name,
                 "hint": "The program may still be running; try vsc_exec(operation='pause') or gdb_exec(operation='interrupt').",
             }
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:  # noqa: BLE001 -- see the comment above
+            if _real_cancellation(exc):
+                raise
+            error = _describe_failure(name, exc)
         else:
-            return [TextContent(type="text", text=json.dumps(result, indent=2, default=str))]
+            return [TextContent(type="text", text=text)]
         # Raise instead of building a CallToolResult ourselves: the mcp SDK's
         # own except-handler turns this into isError=True. Constructing
         # CallToolResult directly only works on mcp>=1.11 -- older SDKs
@@ -993,14 +1186,96 @@ def build_server(
 # ==============================================================================
 
 
+def _stdio_streams() -> tuple[Any, Any]:
+    """stdin/stdout for the MCP transport, tolerant of bad bytes.
+
+    mcp 1.10's stdio_server decodes stdin strictly: one line of invalid UTF-8
+    from the client raised UnicodeDecodeError in its reader task and took the
+    whole server down (newer SDKs pass errors="replace"). Supplying the
+    streams ourselves gives every SDK version the tolerant behaviour; a
+    mangled line then fails JSON parsing as a single bad message. stdout
+    likewise replaces anything unencodable (a lone surrogate echoed back from
+    a request) instead of dying mid-response.
+    """
+    stdin = anyio.wrap_file(
+        io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+    )
+    stdout = anyio.wrap_file(
+        io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    )
+    return stdin, stdout
+
+
+def _initialized_notification() -> Any:
+    from mcp.shared.message import SessionMessage
+    from mcp.types import JSONRPCMessage, JSONRPCNotification
+
+    return SessionMessage(
+        message=JSONRPCMessage(
+            JSONRPCNotification(jsonrpc="2.0", method="notifications/initialized")
+        )
+    )
+
+
+def _cancelled_request_id(message: Any) -> tuple[bool, Any]:
+    """(True, id) if `message` is a notifications/cancelled, else (False, None)."""
+    root = getattr(getattr(message, "message", None), "root", None)
+    if getattr(root, "method", None) != "notifications/cancelled":
+        return False, None
+    params = getattr(root, "params", None)
+    return True, params.get("requestId") if isinstance(params, dict) else None
+
+
+async def _serve(server: Server, read_stream: Any, write_stream: Any) -> None:
+    """server.run(), with client cancellations handled here instead of the SDK.
+
+    In mcp 1.10.x -- the production pin -- a client cancelling an in-flight
+    request (notifications/cancelled, which clients send when the user hits
+    Esc or a call runs past the client's own timeout) makes Server.run()
+    return, so the very next request finds the server gone: the whole MCP
+    session ends over one cancelled call. Newer SDKs fixed this. Taking the
+    notification out of the stream before the SDK sees it, and cancelling the
+    tool call ourselves, gives every version the same behaviour: that one call
+    ends with a "cancelled" error, and the server carries on.
+    """
+    forward_send, forward_receive = anyio.create_memory_object_stream(0)
+    initialized = False
+
+    async def forward() -> None:
+        nonlocal initialized
+        async with forward_send:
+            async for message in read_stream:
+                is_cancel, request_id = _cancelled_request_id(message)
+                if is_cancel:
+                    if request_id is not None:
+                        server.cancel_request(request_id)  # type: ignore[attr-defined]
+                    continue
+                await forward_send.send(message)
+                method = getattr(getattr(getattr(message, "message", None), "root", None), "method", None)
+                if method == "notifications/initialized":
+                    initialized = True
+                elif method == "initialize" and initialized:
+                    # A second initialize mid-session (a confused or
+                    # reconnecting client) leaves mcp 1.10 "initializing"
+                    # forever, failing every later request. Complete the
+                    # handshake on the client's behalf so the session works.
+                    await forward_send.send(_initialized_notification())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(forward)
+        await server.run(
+            forward_receive, write_stream, server.create_initialization_options()
+        )
+        tg.cancel_scope.cancel()
+
+
 async def amain() -> None:
     dbg = Debugger(gdb_path=os.environ.get(ENV_GDB_PATH, "gdb"))
     server = build_server(dbg)
+    stdin, stdout = _stdio_streams()
     try:
-        async with stdio_server() as (read_stream, write_stream):
-            await server.run(
-                read_stream, write_stream, server.create_initialization_options()
-            )
+        async with stdio_server(stdin, stdout) as (read_stream, write_stream):
+            await _serve(server, read_stream, write_stream)
     finally:
         await dbg.shutdown_all()
 

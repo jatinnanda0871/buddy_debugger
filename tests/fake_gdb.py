@@ -8,6 +8,7 @@ later emits `*stopped`.
 Run as: python fake_gdb.py --interpreter=mi3 -q -nx
 """
 
+import os
 import re
 import sys
 import threading
@@ -74,7 +75,24 @@ def _reset_breakpoint() -> None:
 
 
 def _format_bkpt(fields: dict) -> str:
-    return ",".join(f'{k}="{v}"' for k, v in fields.items())
+    def esc(v: str) -> str:
+        return str(v).replace("\\", "\\\\").replace('"', '\\"')
+
+    return ",".join(f'{k}="{esc(v)}"' for k, v in fields.items())
+
+
+def _unquote(arg: str) -> str:
+    """Undo MI c-string quoting the way gdb does: "a \\"b\\"" -> a "b"."""
+    arg = arg.strip()
+    if len(arg) >= 2 and arg[0] == arg[-1] == '"':
+        out, i, body = [], 0, arg[1:-1]
+        while i < len(body):
+            if body[i] == "\\" and i + 1 < len(body):
+                i += 1
+            out.append(body[i])
+            i += 1
+        return "".join(out)
+    return arg
 
 
 def main() -> int:
@@ -101,6 +119,11 @@ def main() -> int:
             prompt()
             continue
 
+        if command.startswith("-exec-arguments"):
+            emit(f"{token}^done")
+            prompt()
+            continue
+
         if command.startswith("-file-exec-and-symbols"):
             emit(f"{token}^done")
             prompt()
@@ -115,7 +138,7 @@ def main() -> int:
         if command.startswith("-break-condition"):
             # "-break-condition NUMBER EXPR..." or bare "-break-condition NUMBER"
             rest = command[len("-break-condition") :].strip().split(" ", 1)
-            expr = rest[1] if len(rest) > 1 else ""
+            expr = _unquote(rest[1]) if len(rest) > 1 else ""
             if expr:
                 _breakpoint["cond"] = expr
             else:
@@ -278,6 +301,52 @@ def main() -> int:
             continue
 
         if command.startswith("-data-evaluate-expression"):
+            # Misbehaviour on demand, keyed by the expression text, so session
+            # tests can reproduce each way a real gdb can let a caller down.
+            if "@@malformed" in command:
+                emit(f'{token}^done,value="unterminated')
+                prompt()
+                continue
+            if "@@die" in command:
+                return 3  # exit without answering
+            if "@@silent" in command:
+                continue  # never answer this one
+            if "@@hugeline" in command:
+                emit(f'{token}^done,value="' + "A" * (2 * 1024 * 1024) + '"')
+                prompt()
+                continue
+            if "@@garbage" in command:
+                sys.stdout.write("\x00\x01\xff not mi at all {[\n")
+                sys.stdout.write("^^^\n=\n*\n~\n12345\n")
+                sys.stdout.flush()
+                emit(f'{token}^done,value="42"')
+                prompt()
+                continue
+            if "@@split" in command:
+                line = f'{token}^done,value="split-ok"\n'
+                sys.stdout.write(line[:5])
+                sys.stdout.flush()
+                time.sleep(0.2)
+                sys.stdout.write(line[5:])
+                sys.stdout.flush()
+                prompt()
+                continue
+            if "@@stderrflood" in command:
+                # gdb warnings, or on Windows the inferior's own stderr: far
+                # more than a pipe buffer holds.
+                for _ in range(4096):
+                    sys.stderr.write("warning: " + "x" * 246 + "\n")
+                sys.stderr.flush()
+                emit(f'{token}^done,value="flooded"')
+                prompt()
+                continue
+            if "@@closeout" in command:
+                # sys.stdout.close() would leave fd 1 open; close the fd so
+                # the reader really sees EOF while this process lives on.
+                sys.stdout.flush()
+                os.close(1)
+                time.sleep(30)
+                return 0
             if "boom" in command:
                 emit(f'{token}^error,msg="No symbol \\"boom\\" in current context."')
             else:
