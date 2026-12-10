@@ -27,6 +27,43 @@ const crypto = require('crypto');
 const MAX_EVENTS = 2000;
 const MAX_OUTPUT = 256 * 1024;
 const MAX_BODY = 4 * 1024 * 1024;
+/** Default and ceiling for one forwarded DAP request, in milliseconds. */
+const DEFAULT_REQUEST_TIMEOUT_MS = 30 * 1000;
+const MAX_REQUEST_TIMEOUT_MS = 60 * 60 * 1000;
+
+/**
+ * Optional DAP requests and the capability that advertises each. Sending one
+ * the adapter never advertised is undefined behaviour: cppdbg's OpenDebugAD7
+ * and vsdbg (both .NET) answer with NotImplementedException and can take the
+ * whole debug session down. Anything not listed is mandatory DAP.
+ */
+const OPTIONAL_REQUESTS = {
+  breakpointLocations: 'supportsBreakpointLocationsRequest',
+  cancel: 'supportsCancelRequest',
+  completions: 'supportsCompletionsRequest',
+  configurationDone: 'supportsConfigurationDoneRequest',
+  dataBreakpointInfo: 'supportsDataBreakpoints',
+  disassemble: 'supportsDisassembleRequest',
+  exceptionInfo: 'supportsExceptionInfoRequest',
+  goto: 'supportsGotoTargetsRequest',
+  gotoTargets: 'supportsGotoTargetsRequest',
+  loadedSources: 'supportsLoadedSourcesRequest',
+  modules: 'supportsModulesRequest',
+  readMemory: 'supportsReadMemoryRequest',
+  restart: 'supportsRestartRequest',
+  restartFrame: 'supportsRestartFrame',
+  reverseContinue: 'supportsStepBack',
+  setDataBreakpoints: 'supportsDataBreakpoints',
+  setExpression: 'supportsSetExpression',
+  setFunctionBreakpoints: 'supportsFunctionBreakpoints',
+  setInstructionBreakpoints: 'supportsInstructionBreakpoints',
+  setVariable: 'supportsSetVariable',
+  stepBack: 'supportsStepBack',
+  stepInTargets: 'supportsStepInTargetsRequest',
+  terminate: 'supportsTerminateRequest',
+  terminateThreads: 'supportsTerminateThreadsRequest',
+  writeMemory: 'supportsWriteMemoryRequest',
+};
 
 /** @type {http.Server | null} */
 let server = null;
@@ -51,6 +88,14 @@ let programOutputLen = 0;
 /** Per-session state the DAP tracker keeps up to date. */
 /** @type {Map<string, {session: any, stopped: boolean, lastStop: any, threadId: number|null}>} */
 const sessions = new Map();
+
+/**
+ * Adapter capabilities by session id, from the `initialize` response and any
+ * later `capabilities` event. Kept apart from `sessions` because the
+ * initialize response arrives before onDidStartDebugSession fires.
+ * @type {Map<string, Record<string, any>>}
+ */
+const capabilities = new Map();
 
 // ---------------------------------------------------------------------------
 // events
@@ -100,7 +145,14 @@ function trackerFactory() {
     createDebugAdapterTracker(session) {
       return {
         onDidSendMessage(message) {
-          if (!message || message.type !== 'event') return;
+          if (!message || typeof message !== 'object') return;
+          if (message.type === 'response' && message.command === 'initialize') {
+            if (message.success && message.body && typeof message.body === 'object') {
+              capabilities.set(session.id, { ...message.body });
+            }
+            return;
+          }
+          if (message.type !== 'event') return;
           const body = message.body || {};
           const state = sessions.get(session.id);
 
@@ -161,6 +213,15 @@ function trackerFactory() {
                 reason: body.reason,
                 threadId: body.threadId,
               });
+              break;
+
+            case 'capabilities':
+              if (body.capabilities && typeof body.capabilities === 'object') {
+                capabilities.set(session.id, {
+                  ...(capabilities.get(session.id) || {}),
+                  ...body.capabilities,
+                });
+              }
               break;
 
             case 'breakpoint':
@@ -227,6 +288,7 @@ function describeSession(state) {
     stopped: state.stopped,
     lastStop: state.lastStop,
     threadId: state.threadId,
+    capabilities: capabilities.get(state.session.id) || null,
   };
 }
 
@@ -251,11 +313,66 @@ async function routeStatus() {
 }
 
 async function routeRequest(body) {
-  const command = body && body.command;
-  if (!command) throw new Error('/request needs a "command" field');
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    throw new Error('/request needs a JSON object body');
+  }
+  const command = body.command;
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new Error('/request needs a "command" field holding a DAP request name');
+  }
+  const args = body.args === undefined || body.args === null ? {} : body.args;
+  if (typeof args !== 'object' || Array.isArray(args)) {
+    throw new Error('/request "args" must be a JSON object');
+  }
+  if (body.sessionId !== undefined && body.sessionId !== null && typeof body.sessionId !== 'string') {
+    throw new Error('/request "sessionId" must be a string');
+  }
   const state = resolveSession(body.sessionId);
-  const response = await state.session.customRequest(command, body.args || {});
-  return { ok: true, command, body: response === undefined ? null : response };
+
+  const flag = OPTIONAL_REQUESTS[command];
+  const caps = capabilities.get(state.session.id);
+  if (flag && caps && !caps[flag]) {
+    throw Object.assign(
+      new Error(
+        `the '${state.session.type}' debug adapter does not support the ` +
+          `'${command}' request (it did not advertise ${flag}), so it was ` +
+          'not sent. The debug session is unaffected.'
+      ),
+      { status: 501 }
+    );
+  }
+
+  let timeoutMs = Number(body.timeoutMs);
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
+  timeoutMs = Math.min(timeoutMs, MAX_REQUEST_TIMEOUT_MS);
+
+  // A wedged adapter never settles customRequest; without the race this HTTP
+  // request -- and the agent waiting on it -- would hang with it.
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () =>
+        reject(
+          Object.assign(
+            new Error(
+              `the debug adapter did not answer '${command}' within ` +
+                `${Math.round(timeoutMs / 1000)}s`
+            ),
+            { status: 504 }
+          )
+        ),
+      timeoutMs
+    );
+  });
+  try {
+    const response = await Promise.race([
+      Promise.resolve(state.session.customRequest(command, args)),
+      timeout,
+    ]);
+    return { ok: true, command, body: response === undefined ? null : response };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function routeEvents(query) {
@@ -698,6 +815,7 @@ function activate(context) {
   context.subscriptions.push(
     vscode.debug.onDidTerminateDebugSession((session) => {
       sessions.delete(session.id);
+      capabilities.delete(session.id);
       pushEvent('sessionTerminated', { sessionId: session.id, name: session.name });
     })
   );

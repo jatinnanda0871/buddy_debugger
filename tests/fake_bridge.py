@@ -13,6 +13,42 @@ import os
 import time
 from typing import Any
 
+#: Mirrors OPTIONAL_REQUESTS in vscode-extension/extension.js.
+OPTIONAL_REQUESTS = {
+    "breakpointLocations": "supportsBreakpointLocationsRequest",
+    "cancel": "supportsCancelRequest",
+    "completions": "supportsCompletionsRequest",
+    "configurationDone": "supportsConfigurationDoneRequest",
+    "dataBreakpointInfo": "supportsDataBreakpoints",
+    "disassemble": "supportsDisassembleRequest",
+    "exceptionInfo": "supportsExceptionInfoRequest",
+    "goto": "supportsGotoTargetsRequest",
+    "gotoTargets": "supportsGotoTargetsRequest",
+    "loadedSources": "supportsLoadedSourcesRequest",
+    "modules": "supportsModulesRequest",
+    "readMemory": "supportsReadMemoryRequest",
+    "restart": "supportsRestartRequest",
+    "restartFrame": "supportsRestartFrame",
+    "reverseContinue": "supportsStepBack",
+    "setDataBreakpoints": "supportsDataBreakpoints",
+    "setExpression": "supportsSetExpression",
+    "setFunctionBreakpoints": "supportsFunctionBreakpoints",
+    "setInstructionBreakpoints": "supportsInstructionBreakpoints",
+    "setVariable": "supportsSetVariable",
+    "stepBack": "supportsStepBack",
+    "stepInTargets": "supportsStepInTargetsRequest",
+    "terminate": "supportsTerminateRequest",
+    "terminateThreads": "supportsTerminateThreadsRequest",
+    "writeMemory": "supportsWriteMemoryRequest",
+}
+
+#: A dap_responses value that never answers -- a wedged debug adapter.
+HANG = object()
+
+
+class AdapterError(Exception):
+    """A dap_responses value: the adapter answers the request with this error."""
+
 
 class FakeBridge:
     def __init__(self, *, token: str = "test-token") -> None:
@@ -34,6 +70,9 @@ class FakeBridge:
         self.breakpoints: list[dict[str, Any]] = []
         self.configs: list[dict[str, Any]] = []
         self.launch_should_fail = False
+        #: Appended verbatim to every /events answer: junk a buggy or
+        #: future bridge might send, to test the client tolerates it.
+        self.extra_events: list[Any] = []
 
         #: every DAP command the client sent, for assertions
         self.dap_calls: list[tuple[str, dict[str, Any]]] = []
@@ -96,7 +135,12 @@ class FakeBridge:
         self.push_event("stopped", reason=reason, threadId=thread_id, sessionId=session_id)
 
     def add_session(
-        self, *, id: str = "s1", name: str = "Debug", type: str = "cppdbg"
+        self,
+        *,
+        id: str = "s1",
+        name: str = "Debug",
+        type: str = "cppdbg",
+        capabilities: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         session = {
             "id": id,
@@ -106,6 +150,7 @@ class FakeBridge:
             "stopped": False,
             "lastStop": None,
             "threadId": None,
+            "capabilities": capabilities,
         }
         self.sessions.append(session)
         self.active_session_id = id
@@ -183,14 +228,42 @@ class FakeBridge:
             }
 
         if path == "/request":
-            command = body["command"]
-            args = body.get("args", {})
+            # Same validation, capability gate and timeout as routeRequest().
+            command = body.get("command") if isinstance(body, dict) else None
+            if not isinstance(command, str) or not command.strip():
+                raise RuntimeError('/request needs a "command" field holding a DAP request name')
+            args = body.get("args")
+            args = {} if args is None else args
+            if not isinstance(args, dict):
+                raise RuntimeError('/request "args" must be a JSON object')
+            session = next(
+                (s for s in self.sessions if s["id"] == (body.get("sessionId") or self.active_session_id)),
+                None,
+            )
+            if session is None:
+                raise RuntimeError("No active debug session.")
+            flag = OPTIONAL_REQUESTS.get(command)
+            caps = session.get("capabilities")
+            if flag and isinstance(caps, dict) and not caps.get(flag):
+                raise RuntimeError(
+                    f"the '{session['type']}' debug adapter does not support the "
+                    f"'{command}' request (it did not advertise {flag}), so it was not sent."
+                )
             self.dap_calls.append((command, args))
             if command not in self.dap_responses:
                 raise RuntimeError(f"unscripted DAP command: {command}")
             response = self.dap_responses[command]
+            timeout_ms = body.get("timeoutMs")
+            timeout = timeout_ms / 1000 if isinstance(timeout_ms, (int, float)) and timeout_ms > 0 else 30.0
+            if response is HANG:
+                await asyncio.sleep(timeout)
+                raise RuntimeError(
+                    f"the debug adapter did not answer '{command}' within {round(timeout)}s"
+                )
             if callable(response):
                 response = response(args)
+            if isinstance(response, Exception):
+                raise RuntimeError(str(response))
             return {"ok": True, "command": command, "body": response}
 
         if path == "/events":
@@ -204,7 +277,7 @@ class FakeBridge:
                 except asyncio.TimeoutError:
                     pass
                 matching = [e for e in self.events if e["seq"] > since]
-            return {"ok": True, "events": matching, "lastSeq": self.seq}
+            return {"ok": True, "events": matching + self.extra_events, "lastSeq": self.seq}
 
         if path == "/output":
             out, self.program_output = self.program_output, ""

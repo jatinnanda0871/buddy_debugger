@@ -132,11 +132,11 @@ backends use the same names and arguments on both.
 | `gdb_session` | `start`, `stop`, `status`, `attach`, `load_core`, `record` |
 | `gdb_exec` | `run`, `continue`, `interrupt`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
 | `gdb_breakpoint` | `set`, `watch`, `list`, `delete`, `enable`, `disable`, `modify` |
-| `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
+| `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
 | `vsc_session` | `status` (call this first), `configs`, `launch`, `terminate` |
 | `vsc_exec` | `continue`, `next`, `step`, `finish`, `pause`, `wait_stop` |
 | `vsc_breakpoint` | `list`, `set`, `delete`, `clear` |
-| `vsc_inspect` | `backtrace`, `frame`, `eval`, `threads`, `memory`, `globals`, `disassemble`, `program_output`, `raw` |
+| `vsc_inspect` | `backtrace`, `frame`, `eval`, `threads`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `program_output`, `raw` |
 
 `gdb_*` tools also take an optional `session` name, so you can hold several
 targets open at once.
@@ -153,6 +153,14 @@ Behaviour worth knowing:
 - **Everything is hex,** on both backends. `memory` dumps rows with an ASCII
   gutter, and `vsc_inspect` also accepts expressions such as `&buf` as an
   `address`.
+- **A failed call fails alone.** Bad arguments, a request the debug adapter
+  doesn't implement, a crashed or silent gdb, or a call the client cancels
+  all come back as an error for that one call; the server and the debug
+  session carry on. Optional DAP requests (`disassemble`, `readMemory`, ...)
+  are only sent if the adapter advertised them.
+- **Nothing waits forever.** Timeouts are capped at an hour and cover time
+  spent queued behind a slow command; step counts (10,000), memory reads
+  (65,536 words) and similar sizes are bounded too.
 
 ## VS Code bridge
 
@@ -184,6 +192,11 @@ issues a new token) **/ Copy Endpoint Info**.
 ## Safety
 
 - `eval` blocks inferior function calls unless you pass `allow_function_calls=true`.
+- `write_memory` and `set_var` change the live program, so they refuse to run
+  unless you pass `allow_writes=true`. `write_memory` takes hex bytes in
+  memory order (at most 64 KiB) and reads them back. `gdb_inspect`'s
+  `set_var` refuses values that call functions in the target; under VS Code
+  that depends on the debug session's own settings.
 - `gdb_session` `stop` detaches rather than kills; pass `kill=true` to kill.
   `attach` freezes the target until you continue it.
 - `record` (needed for the `reverse-*` operations) is slow. Start it after
@@ -191,6 +204,10 @@ issues a new token) **/ Copy Endpoint Info**.
   single step can take minutes.
 - `raw` runs arbitrary GDB commands, including `shell`. For a read-only
   posture, don't expose `gdb_inspect` / `vsc_inspect`.
+- `raw` refuses commands that would make GDB wait for more lines (`python`,
+  `define`, `commands`, `if`, `while`, ...), since those hang the session.
+  Use the one-line form (`python print(1)`) or put the block in a file and
+  `source` it. Arguments containing newlines are refused for the same reason.
 - The bridge socket is `0600`, with a fresh token per VS Code window.
 
 Anyone who can call these tools can read the target's memory and run commands
@@ -216,4 +233,6 @@ Unit, protocol and contract tests run anywhere. The tests in `tests/live/`
 drive real gdb (they skip unless `gdb` and `clang++` are present) and real
 VS Code (they need `BUDDY_DEBUGGER_LIVE_BRIDGE=1`). The contract tests check
 that `extension.js`, the fake bridge and the Python client agree, route for
-route.
+route; `test_extension_js.py` runs the real `extension.js` under Node (skipped
+without `node`). The `test_negative_*` files throw malformed, out-of-range and
+hostile input at every layer, down to raw JSON-RPC over stdio.

@@ -22,9 +22,14 @@ import re
 import time
 from typing import Any
 
+from .guard import bounded_float, bounded_int, check_console_command, single_line
 from .tools import (
+    MAX_MEMORY_WORDS,
+    MAX_TIMEOUT,
     WORD_SIZES,
     build_word_rows,
+    hex_bytes,
+    require_writes,
     render_rows,
     source_context,
     truncate,
@@ -91,6 +96,59 @@ TRAILING_OUTPUT_GRACE = 0.35
 #: (cppvsdbg on Windows, debugpy, delve, ...) is DAP-only.
 GDB_BACKED_TYPES = {"cppdbg"}
 
+#: Optional DAP requests and the `initialize` capability that advertises each.
+#: Sending one the adapter did not advertise is undefined behaviour: the .NET
+#: adapters (cppdbg's OpenDebugAD7, vsdbg) answer with NotImplementedException
+#: at best and can take the debug session down with them. Requests not listed
+#: here are mandatory in DAP and always allowed.
+OPTIONAL_REQUESTS = {
+    "breakpointLocations": "supportsBreakpointLocationsRequest",
+    "cancel": "supportsCancelRequest",
+    "completions": "supportsCompletionsRequest",
+    "configurationDone": "supportsConfigurationDoneRequest",
+    "dataBreakpointInfo": "supportsDataBreakpoints",
+    "disassemble": "supportsDisassembleRequest",
+    "exceptionInfo": "supportsExceptionInfoRequest",
+    "goto": "supportsGotoTargetsRequest",
+    "gotoTargets": "supportsGotoTargetsRequest",
+    "loadedSources": "supportsLoadedSourcesRequest",
+    "modules": "supportsModulesRequest",
+    "readMemory": "supportsReadMemoryRequest",
+    "restart": "supportsRestartRequest",
+    "restartFrame": "supportsRestartFrame",
+    "reverseContinue": "supportsStepBack",
+    "setDataBreakpoints": "supportsDataBreakpoints",
+    "setExpression": "supportsSetExpression",
+    "setFunctionBreakpoints": "supportsFunctionBreakpoints",
+    "setInstructionBreakpoints": "supportsInstructionBreakpoints",
+    "setVariable": "supportsSetVariable",
+    "stepBack": "supportsStepBack",
+    "stepInTargets": "supportsStepInTargetsRequest",
+    "terminate": "supportsTerminateRequest",
+    "terminateThreads": "supportsTerminateThreadsRequest",
+    "writeMemory": "supportsWriteMemoryRequest",
+}
+
+#: How adapters word "I don't do that" -- .NET's NotImplementedException,
+#: vscode-debugadapter's "unrecognized request", and friends.
+_UNSUPPORTED_MARKERS = (
+    "notimplemented",
+    "not implemented",
+    "not supported",
+    "unsupported",
+    "unrecognized request",
+    "unknown request",
+    "unknown command",
+)
+
+#: Largest HTTP answer the client will buffer from the bridge.
+MAX_RESPONSE = 64 * 1024 * 1024
+
+MAX_EXPAND_DEPTH = 5
+MAX_CHILDREN = 1_000
+MAX_FRAMES = 10_000
+MAX_INSTRUCTIONS = 5_000
+
 
 class BridgeError(RuntimeError):
     """The bridge refused a request, or is unreachable."""
@@ -143,8 +201,8 @@ def _pid_alive_windows(pid: int) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
+    if not isinstance(pid, int) or isinstance(pid, bool) or not 0 < pid < 2**31:
+        return False  # not a pid any OS hands out; os.kill would overflow
     if os.name == "nt":
         return _pid_alive_windows(pid)
     try:
@@ -165,9 +223,13 @@ def discover(workspace: str | None = None) -> dict[str, Any]:
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 info = json.load(fh)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
+            continue  # unreadable, not JSON, or nested past the parser's depth
+        if not _valid_descriptor(info):
+            # Half-written, hand-edited or from an incompatible version: skip
+            # it rather than let one bad file make every bridge unreachable.
             continue
-        pid = int(info.get("pid", 0))
+        pid = int(info["pid"])
         if not _pid_alive(pid):
             # VS Code went away without cleaning up.
             with contextlib.suppress(OSError):
@@ -186,12 +248,61 @@ def discover(workspace: str | None = None) -> dict[str, Any]:
     if workspace:
         target = os.path.abspath(workspace)
         for info in candidates:
-            folders = [os.path.abspath(f) for f in info.get("workspaceFolders", [])]
+            folders = [os.path.abspath(f) for f in _folders(info)]
             if any(target == f or target.startswith(f + os.sep) for f in folders):
                 return info
 
-    candidates.sort(key=lambda i: i.get("startedAt", 0), reverse=True)
+    candidates.sort(key=_started_at, reverse=True)
     return candidates[0]
+
+
+def _valid_descriptor(info: Any) -> bool:
+    """A discovery file we can actually connect with."""
+    if not isinstance(info, dict):
+        return False
+    pid = info.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, (int, str)):
+        return False
+    if isinstance(pid, str) and not pid.strip().isdigit():
+        return False
+    token = info.get("token")
+    if not isinstance(token, str) or not token or any(c in token for c in "\r\n"):
+        return False
+    socket_path, port = info.get("socketPath"), info.get("port")
+    if socket_path is not None and not isinstance(socket_path, str):
+        return False
+    if not socket_path:
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            return False
+    host = info.get("host", "127.0.0.1")
+    return isinstance(host, str) and bool(host)
+
+
+def _folders(info: dict[str, Any]) -> list[str]:
+    folders = info.get("workspaceFolders")
+    if not isinstance(folders, list):
+        return []
+    return [f for f in folders if isinstance(f, str) and f]
+
+
+def _started_at(info: dict[str, Any]) -> float:
+    value = info.get("startedAt", 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0.0
+    return float(value)
+
+
+def _seq_of(value: Any, default: int = 0) -> int:
+    """An event sequence number from the bridge, tolerating junk."""
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value == value and abs(value) != float("inf"):
+        return int(value)
+    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
+        return int(value.strip())
+    return default
 
 
 class BridgeClient:
@@ -203,7 +314,7 @@ class BridgeClient:
         self.socket_path = info.get("socketPath")
         self.host = info.get("host", "127.0.0.1")
         self.port = info.get("port")
-        self.workspace_folders = info.get("workspaceFolders", [])
+        self.workspace_folders = _folders(info)
 
     async def _open(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
         if self.socket_path:
@@ -251,7 +362,20 @@ class BridgeClient:
             writer.write(head + payload)
             await writer.drain()
 
-            raw = await reader.read()
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = await reader.read(1 << 16)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RESPONSE:
+                    raise BridgeError(
+                        f"bridge answer exceeded {MAX_RESPONSE // (1024 * 1024)} MiB; "
+                        "ask for less (a smaller count or depth)."
+                    )
+                chunks.append(chunk)
+            raw = b"".join(chunks)
         finally:
             writer.close()
             with contextlib.suppress(OSError):
@@ -274,8 +398,10 @@ class BridgeClient:
 
         if status == 401:
             raise BridgeError("bridge rejected the token; restart VS Code's bridge")
+        if not isinstance(parsed, dict):
+            raise BridgeError(f"bridge returned a non-object answer (HTTP {status})")
         if status >= 400 or not parsed.get("ok", False):
-            raise BridgeError(parsed.get("error") or f"bridge error (HTTP {status})")
+            raise BridgeError(str(parsed.get("error") or f"bridge error (HTTP {status})"))
         return parsed
 
     # -- convenience --------------------------------------------------------
@@ -294,11 +420,14 @@ class BridgeClient:
         payload: dict[str, Any] = {"command": command, "args": args or {}}
         if session_id:
             payload["sessionId"] = session_id
-        result = await self.call("POST", "/request", payload, timeout=timeout)
+        payload["timeoutMs"] = int(timeout * 1000)
+        result = await self.call("POST", "/request", payload, timeout=timeout + 5)
         return result.get("body")
 
     async def events(self, since: int, wait: float) -> dict[str, Any]:
-        wait_s = int(max(0, min(wait, 60)))
+        # Rounded up: a sub-second remainder truncated to wait=0 would turn the
+        # caller's poll loop into a busy loop against the bridge.
+        wait_s = max(0, min(60, int(wait + 0.999)))
         return await self.call(
             "GET",
             f"/events?since={int(since)}&wait={wait_s}",
@@ -332,9 +461,17 @@ class VSCodeDebugger:
         return self._client
 
     async def _dap(self, command: str, args: dict[str, Any] | None = None, **kw) -> Any:
+        if command in OPTIONAL_REQUESTS:
+            await self._require_capability(command)
         try:
             return await self.client().dap(command, args, **kw)
         except BridgeError as exc:
+            if any(marker in str(exc).lower() for marker in _UNSUPPORTED_MARKERS):
+                raise BridgeError(
+                    f"the debug adapter does not implement the {command!r} "
+                    f"request ({exc}). Nothing was changed; the debug session "
+                    "is still usable for other operations."
+                ) from exc
             # A debug adapter that is shutting down rejects in-flight requests
             # with a bare "Canceled", which tells the caller nothing. This is
             # the common case of inspecting state after the program exited.
@@ -353,6 +490,27 @@ class VSCodeDebugger:
                 f"the debug adapter canceled {command!r} -- the session is "
                 "shutting down. Check vsc_session(operation='status')."
             ) from exc
+
+    async def _require_capability(self, command: str) -> None:
+        """Refuse an optional request the adapter never advertised.
+
+        Unknown capabilities (an older bridge, or a session that started
+        before the bridge saw its `initialize`) let the request through; the
+        unsupported-request handling in _dap still catches a refusal.
+        """
+        session = await self._active_session()
+        capabilities = (session or {}).get("capabilities")
+        if not isinstance(capabilities, dict):
+            return
+        flag = OPTIONAL_REQUESTS[command]
+        if capabilities.get(flag):
+            return
+        kind = (session or {}).get("type") or "this"
+        raise BridgeError(
+            f"the {kind!r} debug adapter does not support the {command!r} "
+            f"request (it did not advertise {flag}), so it was not sent. "
+            "The debug session is unaffected."
+        )
 
     # -- session ------------------------------------------------------------
 
@@ -415,8 +573,15 @@ class VSCodeDebugger:
     ) -> dict[str, Any]:
         """Start a launch.json configuration -- the same path as pressing F5,
         including its preLaunchTask and envFile."""
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        if name is not None and not isinstance(name, str):
+            raise ValueError(f"name must be a string, got {type(name).__name__}")
+        if config is not None and not isinstance(config, dict):
+            raise ValueError(f"config must be an object, got {type(config).__name__}")
+        if folder is not None and not isinstance(folder, str):
+            raise ValueError(f"folder must be a string, got {type(folder).__name__}")
         client = self.client(refresh=True)
-        before = (await client.status()).get("lastSeq", 0)
+        before = _seq_of((await client.status()).get("lastSeq", 0))
         body: dict[str, Any] = {}
         if name:
             body["name"] = name
@@ -424,7 +589,10 @@ class VSCodeDebugger:
             body["config"] = config
         if folder:
             body["folder"] = folder
-        result = await client.call("POST", "/launch", body, timeout=timeout)
+        # VS Code's own start (preLaunchTask build included) gets the budget,
+        # but never less than a short floor: timeout=0 means "don't wait for
+        # a stop", not "fail the launch instantly".
+        result = await client.call("POST", "/launch", body, timeout=max(timeout, 30.0))
 
         out: dict[str, Any] = {
             "started": True,
@@ -455,8 +623,11 @@ class VSCodeDebugger:
             raise ValueError(
                 f"unknown kind {kind!r}; use one of: {', '.join(sorted(RESUME_COMMANDS))}"
             )
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        if thread_id is not None:
+            thread_id = bounded_int(thread_id, "thread_id", 0, 2**31 - 1)
         client = self.client()
-        before = (await client.status()).get("lastSeq", 0)
+        before = _seq_of((await client.status()).get("lastSeq", 0))
         if thread_id is None:
             thread_id = await self._current_thread_id()
         await self._dap(RESUME_COMMANDS[kind], {"threadId": thread_id})
@@ -464,8 +635,9 @@ class VSCodeDebugger:
         return await self._describe_event(event, running_hint=True)
 
     async def wait_stop(self, *, timeout: float = 60.0) -> dict[str, Any]:
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         client = self.client()
-        before = (await client.status()).get("lastSeq", 0)
+        before = _seq_of((await client.status()).get("lastSeq", 0))
         event, _seq = await self._await_stop(before, timeout)
         return await self._describe_event(event, running_hint=True)
 
@@ -484,11 +656,14 @@ class VSCodeDebugger:
             if remaining <= 0:
                 return None, cursor
             batch = await self.client().events(cursor, min(remaining, 20))
-            for event in batch.get("events", []):
-                cursor = max(cursor, int(event.get("seq", cursor)))
+            events = batch.get("events")
+            for event in events if isinstance(events, list) else []:
+                if not isinstance(event, dict):
+                    continue
+                cursor = max(cursor, _seq_of(event.get("seq"), cursor))
                 if event.get("type") in STOP_EVENTS:
                     return event, cursor
-            cursor = max(cursor, int(batch.get("lastSeq", cursor)))
+            cursor = max(cursor, _seq_of(batch.get("lastSeq"), cursor))
 
     async def _fold_in_output(self, out: dict[str, Any]) -> None:
         """Attach pending program output; never let it cost us the report."""
@@ -644,11 +819,14 @@ class VSCodeDebugger:
     async def backtrace(
         self, *, thread_id: int | None = None, limit: int = 30
     ) -> dict[str, Any]:
+        limit = bounded_int(limit, "limit", 1, MAX_FRAMES)
         if thread_id is None:
             thread_id = await self._current_thread_id()
+        else:
+            thread_id = bounded_int(thread_id, "thread_id", 0, 2**31 - 1)
         result = await self._dap(
             "stackTrace",
-            {"threadId": thread_id, "startFrame": 0, "levels": int(limit)},
+            {"threadId": thread_id, "startFrame": 0, "levels": limit},
         )
         frames = []
         for frame in (result or {}).get("stackFrames", []):
@@ -672,8 +850,11 @@ class VSCodeDebugger:
         self, frame_id: int, *, expand_depth: int = 1, max_children: int = 60
     ) -> dict[str, Any]:
         """Scopes and variables for a frame, with children expanded one level."""
+        frame_id = bounded_int(frame_id, "frame_id", 0, 2**53)
+        expand_depth = bounded_int(expand_depth, "expand_depth", 0, MAX_EXPAND_DEPTH)
+        max_children = bounded_int(max_children, "max_children", 1, MAX_CHILDREN)
         await self._ensure_hex_output()
-        scopes_result = await self._dap("scopes", {"frameId": int(frame_id)})
+        scopes_result = await self._dap("scopes", {"frameId": frame_id})
         out: dict[str, Any] = {"frame_id": frame_id, "scopes": []}
         for scope in (scopes_result or {}).get("scopes", []):
             if scope.get("expensive"):
@@ -724,6 +905,17 @@ class VSCodeDebugger:
         frame_id: int | None = None,
         context: str = "watch",
     ) -> dict[str, Any]:
+        if not isinstance(expression, str) or not expression.strip():
+            raise ValueError("expression must be a non-empty string")
+        if context not in ("watch", "repl", "hover", "clipboard", "variables"):
+            raise ValueError(
+                f"context must be one of watch, repl, hover, clipboard, variables; got {context!r}"
+            )
+        if context == "repl" and expression.lstrip().startswith("-exec"):
+            # The REPL hands -exec straight to gdb; same block-command hazard.
+            check_console_command(expression.lstrip()[len("-exec"):].strip(), "expression")
+        if frame_id is not None:
+            frame_id = bounded_int(frame_id, "frame_id", 0, 2**53)
         await self._ensure_hex_output()
         if frame_id is None:
             frame_id = await self._top_frame_id()
@@ -804,6 +996,12 @@ class VSCodeDebugger:
         self, command: str, *, tool_name: str = "vsc_inspect(operation='raw')"
     ) -> dict[str, Any]:
         """Run a raw GDB command through cppdbg's `-exec` REPL escape."""
+        # This is the user's own F5 session: a command that opens a block
+        # (python, define, commands, ...) would leave cppdbg's gdb waiting for
+        # an `end` that never arrives, wedging the session they are using --
+        # and unlike gdb_inspect(operation='raw') there is no MI channel to
+        # send that `end` on.
+        check_console_command(command)
         await self._require_gdb_backend(tool_name)
         frame_id = await self._top_frame_id()
         args: dict[str, Any] = {
@@ -857,12 +1055,15 @@ class VSCodeDebugger:
     async def disassemble(
         self, memory_reference: str, *, count: int = 20, offset: int = 0
     ) -> dict[str, Any]:
+        memory_reference = single_line(memory_reference, "address")
+        count = bounded_int(count, "instruction_count", 1, MAX_INSTRUCTIONS)
+        offset = bounded_int(offset, "offset", -MAX_INSTRUCTIONS, MAX_INSTRUCTIONS)
         result = await self._dap(
             "disassemble",
             {
                 "memoryReference": memory_reference,
-                "instructionCount": int(count),
-                "instructionOffset": int(offset),
+                "instructionCount": count,
+                "instructionOffset": offset,
                 "resolveSymbols": True,
             },
         )
@@ -875,7 +1076,9 @@ class VSCodeDebugger:
         `&buf` or `packet->payload`, so evaluate anything that is not already
         a bare address.
         """
-        text = expression.strip()
+        text = single_line(expression, "address").strip()
+        if not text:
+            raise ValueError("address must not be empty")
         if text.startswith("0x") or text.isdigit():
             return text
         frame_id = await self._top_frame_id()
@@ -912,14 +1115,21 @@ class VSCodeDebugger:
                 f"word_size must be one of {WORD_SIZES} "
                 "(4 = word, 8 = giant word, as in GDB's x/ sizes)"
             )
+        count = bounded_int(count, "count", 1, MAX_MEMORY_WORDS)
+        offset = bounded_int(offset, "offset", -(2**31), 2**31 - 1)
+        if per_row is not None:
+            per_row = bounded_int(per_row, "per_row", 1, 64)
+        # Before resolving the address: that evaluates an expression, and an
+        # adapter without readMemory should be refused without side effects.
+        await self._require_capability("readMemory")
         reference = await self._resolve_address(memory_reference)
-        byte_count = max(1, int(count)) * word_size
+        byte_count = count * word_size
         result = await self._dap(
             "readMemory",
             {
                 "memoryReference": reference,
                 "count": byte_count,
-                "offset": int(offset),
+                "offset": offset,
             },
         )
         encoded = (result or {}).get("data") or ""
@@ -945,6 +1155,76 @@ class VSCodeDebugger:
             "dump": truncate(render_rows(rows), 8000),
         }
 
+    async def write_memory(
+        self, memory_reference: str, data: str, *, allow_writes: bool = False
+    ) -> dict[str, Any]:
+        """Write raw bytes through DAP writeMemory."""
+        require_writes(allow_writes, "write_memory")
+        raw = hex_bytes(data)
+        # Before resolving the address: that evaluates an expression, and an
+        # adapter without writeMemory should be refused without side effects.
+        await self._require_capability("writeMemory")
+        reference = await self._resolve_address(memory_reference)
+        result = await self._dap(
+            "writeMemory",
+            {
+                "memoryReference": reference,
+                "offset": 0,
+                "data": base64.b64encode(raw).decode("ascii"),
+                "allowPartial": False,
+            },
+        )
+        written = (result or {}).get("bytesWritten")
+        return {
+            "address": reference,
+            "bytes_written": len(raw) if written is None else written,
+        }
+
+    async def set_variable(
+        self,
+        expression: str,
+        value: str,
+        *,
+        allow_writes: bool = False,
+        frame_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Assign `value` to `expression` in the stopped frame.
+
+        DAP setExpression where the adapter offers it; on cppdbg, which does
+        not, gdb's own `set var` through the -exec escape.
+        """
+        require_writes(allow_writes, "set_var")
+        for text, field in ((expression, "expression"), (value, "value")):
+            if not single_line(text, field).strip():
+                raise ValueError(f"{field} must be a non-empty expression")
+        if frame_id is not None:
+            frame_id = bounded_int(frame_id, "frame_id", 0, 2**53)
+        session = await self._active_session()
+        capabilities = (session or {}).get("capabilities")
+        if isinstance(capabilities, dict) and capabilities.get("supportsSetExpression"):
+            if frame_id is None:
+                frame_id = await self._top_frame_id()
+            args: dict[str, Any] = {"expression": expression, "value": value}
+            if frame_id is not None:
+                args["frameId"] = frame_id
+            result = await self._dap("setExpression", args)
+            return {
+                "expression": expression,
+                "value": truncate(str((result or {}).get("value", "")), 8000),
+            }
+        if (session or {}).get("type") in GDB_BACKED_TYPES:
+            await self.exec_gdb(
+                f"set var ({expression}) = ({value})",
+                tool_name="vsc_inspect(operation='set_var')",
+            )
+            after = await self.evaluate(expression)
+            return {"expression": expression, "value": after["value"]}
+        kind = (session or {}).get("type") or "this"
+        raise BridgeError(
+            f"the {kind!r} debug adapter supports neither setExpression nor a "
+            "GDB console, so set_var cannot assign here."
+        )
+
     async def list_globals(
         self, *, pattern: str | None = None, include_values: bool = False
     ) -> dict[str, Any]:
@@ -953,6 +1233,8 @@ class VSCodeDebugger:
         DAP has no request for this -- cppdbg exposes only Locals and Registers
         scopes -- so it goes through the raw GDB escape.
         """
+        if pattern is not None:
+            pattern = single_line(pattern, "pattern")
         listing = await self.exec_gdb(
             f"info variables {pattern or ''}".strip(),
             tool_name="vsc_inspect(operation='globals')",

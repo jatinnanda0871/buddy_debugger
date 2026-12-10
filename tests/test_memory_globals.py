@@ -336,7 +336,7 @@ async def test_gdb_memory_requests_the_right_geometry(gdb_debugger):
     await gdb_debugger.read_memory("0x1000", count=8, word_size=4)
     command = next(c for c in sent if c.startswith("-data-read-memory "))
     # 8 words of 4 bytes, 4 per row -> hex format, 2 rows x 4 cols, ascii on
-    assert command == "-data-read-memory 0x1000 x 4 2 4 ."
+    assert command == '-data-read-memory "0x1000" x 4 2 4 .'
 
 
 async def test_gdb_memory_always_requests_the_ascii_gutter(gdb_debugger):
