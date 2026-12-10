@@ -241,6 +241,29 @@ def _pop_operation(name: str, args: dict[str, Any]) -> str:
 
 # -- gdb_session ----------------------------------------------------------------
 
+#: Shared by gdb_session start and connect: settings for a non-host CPU.
+_CROSS_TARGET_PROPS: dict[str, Any] = {
+    "gdb_path": {
+        "type": "string",
+        "description": (
+            "gdb executable for this session, e.g. 'gdb-multiarch' or 'arm-none-eabi-gdb'. "
+            "Defaults to GDB_PATH, else 'gdb' -- which usually knows only the host CPU."
+        ),
+    },
+    "architecture": {
+        "type": "string",
+        "description": (
+            "Target CPU when gdb cannot tell from the binary: 'arm', 'armv7e-m', 'aarch64', "
+            "'riscv:rv32', 'i386:x86-64', ... ('auto' to reset). Needs a gdb built for it."
+        ),
+    },
+    "endian": {"type": "string", "enum": ["auto", "little", "big"], "description": "Target byte order."},
+    "sysroot": {
+        "type": "string",
+        "description": "Local copy of the target's root filesystem, for its shared libraries.",
+    },
+}
+
 GDB_SESSION_OPS: dict[str, dict[str, Any]] = {
     "start": {
         "description": "Start a GDB session, optionally loading a binary. Call this before any other gdb_* operation.",
@@ -249,8 +272,9 @@ GDB_SESSION_OPS: dict[str, dict[str, Any]] = {
                 "type": "string",
                 "description": (
                     "Path to an executable. Meaning depends on operation: the "
-                    "program to run (start), extra symbol source (attach), or "
-                    "the program that produced the core (load_core)."
+                    "program to run (start), extra symbol source (attach), the "
+                    "program on the remote target (connect), or the program "
+                    "that produced the core (load_core)."
                 ),
             },
             "args": {
@@ -264,6 +288,7 @@ GDB_SESSION_OPS: dict[str, dict[str, Any]] = {
                 "default": False,
                 "description": "Load ~/.gdbinit (pretty printers etc). Off by default for reproducibility.",
             },
+            **_CROSS_TARGET_PROPS,
         },
         "required": [],
     },
@@ -289,6 +314,32 @@ GDB_SESSION_OPS: dict[str, dict[str, Any]] = {
             "pid": {"type": "integer", "description": "PID of the process to attach to."},
         },
         "required": ["pid"],
+    },
+    "connect": {
+        "description": (
+            "Connect to a remote target -- gdbserver, OpenOCD, J-Link, pyOCD, QEMU's gdbstub -- "
+            "for embedded and cross-architecture debugging (ARM, AArch64, RISC-V, ...). Opens a "
+            "session if none is running. The target halts on connect; then use gdb_exec as usual. "
+            "Pass the cross gdb as gdb_path (gdb-multiarch, arm-none-eabi-gdb) unless GDB_PATH is set."
+        ),
+        "properties": {
+            "target": {
+                "type": "string",
+                "description": "What `target remote` takes: 'localhost:3333', '192.168.1.5:2345', '/dev/ttyUSB0', or '| command'.",
+            },
+            "extended": {
+                "type": "boolean",
+                "default": False,
+                "description": "Use `target extended-remote` (gdbserver --multi), where gdb_exec run can start programs.",
+            },
+            "download": {
+                "type": "boolean",
+                "default": False,
+                "description": "Load the binary onto the target after connecting (gdb's `load`; flashes an MCU).",
+            },
+            "timeout": {"type": "number", "default": 30, "description": "Seconds to wait for the connection."},
+        },
+        "required": ["target"],
     },
     "load_core": {
         "description": "Load a core dump for post-mortem analysis and return the crash backtrace. Opens a session if none is running.",
@@ -329,6 +380,8 @@ async def _dispatch_gdb_session(
             return await dbg.status(session=session)
         case "attach":
             return await dbg.attach(session=session, **args)
+        case "connect":
+            return await dbg.connect(session=session, **args)
         case "load_core":
             return await dbg.load_core(session=session, **args)
         case "record":
@@ -338,6 +391,16 @@ async def _dispatch_gdb_session(
 
 
 # -- gdb_exec ---------------------------------------------------------------------
+
+#: Shared by the resume operations on both backends.
+_WAIT_FOR_STOP = {
+    "type": "boolean",
+    "default": True,
+    "description": (
+        "false: return as soon as the program is moving, without waiting for it to stop. "
+        "Halt it later with interrupt/pause, or collect the stop with wait_stop."
+    ),
+}
 
 #: Forwarded straight to Debugger.step()'s STEP_KINDS.
 _GDB_STEP_KINDS = ("step", "next", "finish", "stepi", "nexti", "until", "return")
@@ -355,17 +418,33 @@ GDB_EXEC_OPS: dict[str, dict[str, Any]] = {
                 "description": "Break at main immediately, so you can set breakpoints on lazily-loaded symbols.",
             },
             "timeout": {"type": "number", "default": 30, "description": "Seconds to wait for a stop."},
+            "wait_for_stop": _WAIT_FOR_STOP,
         },
         "required": [],
     },
     "continue": {
-        "description": "Resume execution and wait for the next stop. If it returns state=running, the program did not stop within the timeout.",
-        "properties": {},
+        "description": (
+            "Resume execution and wait for the next stop. If it returns state=running, the program "
+            "did not stop within the timeout. With wait_for_stop=false it returns at once; then "
+            "interrupt or wait_stop."
+        ),
+        "properties": {
+            "timeout": {"type": "number", "default": 30, "description": "Seconds to wait for a stop."},
+            "wait_for_stop": _WAIT_FOR_STOP,
+        },
         "required": [],
     },
     "interrupt": {
-        "description": "Halt a running inferior so you can inspect it.",
-        "properties": {},
+        "description": (
+            "Halt a running program so you can inspect it -- also one resumed with "
+            "wait_for_stop=false, or still running after a continue timed out."
+        ),
+        "properties": {"timeout": {"type": "number", "default": 10, "description": "Seconds to wait for it to halt."}},
+        "required": [],
+    },
+    "wait_stop": {
+        "description": "Wait for the next stop of a program that is running (after wait_for_stop=false, or a timed-out continue).",
+        "properties": {"timeout": {"type": "number", "default": 60}},
         "required": [],
     },
     **{
@@ -415,7 +494,9 @@ async def _dispatch_gdb_exec(
     if operation == "continue":
         return await dbg.cont(session=session, **args)
     if operation == "interrupt":
-        return await dbg.interrupt(session=session)
+        return await dbg.interrupt(session=session, **args)
+    if operation == "wait_stop":
+        return await dbg.wait_stop(session=session, **args)
     if operation in _GDB_STEP_KINDS:
         return await dbg.step(operation, session=session, **args)
     if operation.startswith("reverse-"):
@@ -425,6 +506,16 @@ async def _dispatch_gdb_exec(
 
 # -- gdb_breakpoint -----------------------------------------------------------------
 
+_CONDITION_EVALUATION = {
+    "type": "string",
+    "enum": ["auto", "host", "target"],
+    "description": (
+        "Who evaluates breakpoint conditions (session-wide): 'target' sends them to a remote "
+        "stub such as gdbserver, so a false condition never stops the target -- far faster on "
+        "a hot path. gdb falls back to 'host' with a warning when the target cannot do it."
+    ),
+}
+
 GDB_BREAKPOINT_OPS: dict[str, dict[str, Any]] = {
     "set": {
         "description": "Create a breakpoint at a function, file:line, or *address.",
@@ -433,6 +524,7 @@ GDB_BREAKPOINT_OPS: dict[str, dict[str, Any]] = {
             "condition": {"type": "string", "description": "Only stop when this expression is true."},
             "temporary": {"type": "boolean", "default": False, "description": "Delete after first hit."},
             "ignore_count": {"type": "integer", "description": "Skip this many hits before stopping."},
+            "condition_evaluation": _CONDITION_EVALUATION,
         },
         "required": ["location"],
     },
@@ -475,6 +567,7 @@ GDB_BREAKPOINT_OPS: dict[str, dict[str, Any]] = {
             "number": {"type": "integer"},
             "condition": {"type": "string", "description": "Only stop when this expression is true."},
             "ignore_count": {"type": "integer", "description": "Skip this many hits before stopping."},
+            "condition_evaluation": _CONDITION_EVALUATION,
         },
         "required": ["number"],
     },
@@ -551,7 +644,8 @@ GDB_INSPECT_OPS: dict[str, dict[str, Any]] = {
         "description": (
             "Dump a range of memory in hex. Reads `count` words of `word_size` "
             "bytes, laid out in rows with an ASCII gutter. word_size follows "
-            "GDB's x/ sizes: 4 = word, 8 = giant word (pointers on x86-64)."
+            "GDB's x/ sizes: 4 = word, 8 = giant word. Pointers are 8 bytes on "
+            "64-bit targets (x86-64, AArch64) and 4 on 32-bit ones (ARM, RV32)."
         ),
         "properties": {
             "address": {
@@ -712,12 +806,12 @@ async def _dispatch_gdb_inspect(
 TOOLS: list[Tool] = [
     _dispatch_tool(
         "gdb_session",
-        "Manage a standalone GDB session's lifecycle: start it, stop it, check its status, attach to a running process, load a core dump, or toggle execution recording.",
+        "Manage a standalone GDB session's lifecycle: start it, stop it, check its status, attach to a running process, connect to a remote target (gdbserver/OpenOCD/QEMU, any CPU architecture), load a core dump, or toggle execution recording.",
         GDB_SESSION_OPS,
     ),
     _dispatch_tool(
         "gdb_exec",
-        "Advance or rewind execution and wait for the next stop. Forward operations: run, continue, interrupt, step, next, finish, stepi, nexti, until, return. Backward (requires gdb_session record first): reverse-continue, reverse-step, reverse-next, reverse-finish.",
+        "Advance or rewind execution and wait for the next stop. Forward operations: run, continue, interrupt, wait_stop, step, next, finish, stepi, nexti, until, return. Backward (requires gdb_session record first): reverse-continue, reverse-step, reverse-next, reverse-finish. run/continue accept wait_for_stop=false to return immediately.",
         GDB_EXEC_OPS,
     ),
     _dispatch_tool(
@@ -827,15 +921,16 @@ VSC_EXEC_OPS: dict[str, dict[str, Any]] = {
     **{
         op: {
             "description": {
-                "continue": "Resume the program and wait for the next stop.",
+                "continue": "Resume the program and wait for the next stop (wait_for_stop=false returns at once; then pause or wait_stop). VS Code's own UI shows it running.",
                 "next": "Single-step over calls (the DAP 'next' request).",
                 "step": "Single-step into calls (the DAP 'stepIn' request).",
                 "finish": "Run until the current frame returns (the DAP 'stepOut' request).",
-                "pause": "Halt a running program so you can inspect it.",
+                "pause": "Halt a running program so you can inspect it. Returns at once if it is already stopped.",
             }[op],
             "properties": {
                 "thread_id": {"type": "integer"},
                 "timeout": {"type": "number", "default": 30},
+                **({} if op == "pause" else {"wait_for_stop": _WAIT_FOR_STOP}),
             },
             "required": [],
         }
@@ -1014,6 +1109,7 @@ _VSC_BREAKPOINT_SPECS = {
     "items": {
         "type": "object",
         "properties": {
+            "id": {"type": "string", "description": "A breakpoint id from operation=list (delete only)."},
             "file": {"type": "string"},
             "line": {"type": "integer"},
             "functionName": {"type": "string"},
@@ -1021,7 +1117,10 @@ _VSC_BREAKPOINT_SPECS = {
             "hitCondition": {"type": "string"},
         },
     },
-    "description": "Each entry is {file, line} or {functionName}, with an optional condition / hitCondition.",
+    "description": (
+        "Each entry is {file, line} or {functionName}, with an optional condition / hitCondition. "
+        "For delete, an {id} from operation=list works too."
+    ),
 }
 
 VSC_BREAKPOINT_OPS: dict[str, dict[str, Any]] = {
@@ -1031,12 +1130,16 @@ VSC_BREAKPOINT_OPS: dict[str, dict[str, Any]] = {
         "required": [],
     },
     "set": {
-        "description": "Add breakpoints in VS Code's UI, so the user sees them in the editor gutter.",
+        "description": (
+            "Add breakpoints in VS Code's UI, so the user sees them in the editor gutter. "
+            "One already at the same file:line (or function) is replaced, so this also "
+            "changes a condition."
+        ),
         "properties": {"breakpoints": _VSC_BREAKPOINT_SPECS},
         "required": ["breakpoints"],
     },
     "delete": {
-        "description": "Remove the breakpoints matching these entries.",
+        "description": "Remove the breakpoints at these file:line locations or functions, or with these ids. Reports any that matched nothing.",
         "properties": {"breakpoints": _VSC_BREAKPOINT_SPECS},
         "required": ["breakpoints"],
     },
@@ -1372,7 +1475,37 @@ def _is_clean_shutdown(exc: BaseException) -> bool:
     return all(isinstance(leaf, KeyboardInterrupt) for leaf in _leaf_exceptions(exc))
 
 
+def self_check() -> int:
+    """`buddy-debugger --check`: load the server and build its tool list, then exit.
+
+    The installers run this after installing so a set of
+    libraries that installs but cannot start -- e.g. an MCP SDK next to a
+    pydantic newer than it supports -- fails there, not in the MCP client.
+    An import failure surfaces before this runs, as a traceback and exit 1.
+    """
+    import importlib.metadata
+    import platform
+
+    from mcp import types
+
+    from . import __version__
+
+    async def tool_list() -> list[Tool]:
+        server = build_server(Debugger(gdb_path=os.environ.get(ENV_GDB_PATH, "gdb")))
+        handler = server.request_handlers[types.ListToolsRequest]
+        result = await handler(types.ListToolsRequest(method="tools/list"))
+        return result.root.tools
+
+    tools = asyncio.run(tool_list())
+    versions = ", ".join(f"{name} {importlib.metadata.version(name)}" for name in ("mcp", "pydantic"))
+    print(f"buddy-debugger {__version__}: ok ({len(tools)} tools; {versions}; "
+          f"Python {platform.python_version()})")
+    return 0
+
+
 def main() -> None:
+    if sys.argv[1:] == ["--check"]:
+        raise SystemExit(self_check())
     try:
         asyncio.run(amain())
     except BaseException as exc:

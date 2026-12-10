@@ -50,9 +50,47 @@ const adapter = {
         loop.self = loop;
         return Promise.resolve(loop);
       }
+      case 'continue':
+      case 'next':
+      case 'stepIn':
+      case 'stepOut':
+        if (adapter.refuseResume) return Promise.reject(new Error('Unable to resume: not stopped'));
+        return Promise.resolve({ allThreadsContinued: true });
       default:
         return Promise.resolve({ command });
     }
+  },
+};
+
+// Everything VS Code sends the adapter -- customRequest and its own UI
+// commands alike -- passes through the debug adapter tracker, as it does in
+// VS Code; `wire` does the same here.
+const wire = {
+  tracker: null,
+  seq: 1000,
+  send(command, args) {
+    const requestSeq = ++wire.seq;
+    if (wire.tracker && wire.tracker.onWillReceiveMessage) {
+      wire.tracker.onWillReceiveMessage({ type: 'request', seq: requestSeq, command, arguments: args });
+    }
+    const answer = (success, body, message) => {
+      if (wire.tracker) {
+        wire.tracker.onDidSendMessage({
+          type: 'response', request_seq: requestSeq, command, success, body, message,
+        });
+      }
+    };
+    let result;
+    try {
+      result = Promise.resolve(adapter.customRequest(command, args));
+    } catch (err) {
+      answer(false, undefined, String(err && err.message || err));
+      throw err;
+    }
+    return result.then(
+      (body) => { answer(true, body); return body; },
+      (err) => { answer(false, undefined, String(err && err.message || err)); throw err; }
+    );
   },
 };
 
@@ -61,8 +99,19 @@ const session = {
   name: 'Debug',
   type: 'cppdbg',
   workspaceFolder: null,
-  customRequest: (command, args) => adapter.customRequest(command, args),
+  customRequest: (command, args) => wire.send(command, args),
 };
+
+// VS Code's own Continue / Step buttons, as commands. `ui.mode` scripts them:
+// 'normal' sends the request like VS Code does, 'inert' does nothing (no
+// focused stopped thread), 'throws' fails outright.
+const UI_COMMANDS = {
+  'workbench.action.debug.continue': 'continue',
+  'workbench.action.debug.stepOver': 'next',
+  'workbench.action.debug.stepInto': 'stepIn',
+  'workbench.action.debug.stepOut': 'stepOut',
+};
+const ui = { mode: 'normal', executed: [], focusedThread: 1 };
 
 // -- the stand-in vscode module -------------------------------------------------
 
@@ -106,7 +155,17 @@ const vscode = {
     startDebugging: () => Promise.resolve(false),
     stopDebugging: () => Promise.resolve(),
   },
-  commands: { registerCommand: () => disposable },
+  commands: {
+    registerCommand: () => disposable,
+    executeCommand(command) {
+      ui.executed.push(command);
+      if (ui.mode === 'throws') return Promise.reject(new Error('command failed'));
+      if (ui.mode === 'inert') return Promise.resolve();
+      const dap = UI_COMMANDS[command];
+      if (!dap) return Promise.resolve();
+      return wire.send(dap, { threadId: ui.focusedThread }).catch(() => undefined);
+    },
+  },
   workspace: {
     name: 'harness',
     workspaceFolders: [],
@@ -195,13 +254,34 @@ async function main() {
   // A session starts, and its adapter answers `initialize` as cppdbg might.
   for (const cb of handlers.started) cb(session);
   const tracker = handlers.trackerFactory.createDebugAdapterTracker(session);
+  wire.tracker = tracker;
 
   const results = {};
   for (const testCase of cases) {
     for (const message of testCase.adapterMessages || []) tracker.onDidSendMessage(message);
+    // Raw tracker traffic, in order: {will: msg} goes to the adapter, {did: msg} comes back.
+    for (const step of testCase.trackerTraffic || []) {
+      if (step.will && tracker.onWillReceiveMessage) tracker.onWillReceiveMessage(step.will);
+      if (step.did) tracker.onDidSendMessage(step.did);
+    }
+    ui.mode = testCase.uiMode || 'normal';
+    ui.executed = [];
+    adapter.refuseResume = !!testCase.refuseResume;
+    vscode.debug.activeStackItem = testCase.focusedThread
+      ? { session, threadId: testCase.focusedThread }
+      : undefined;
+    // "$first" in a breakpoint id stands for the first breakpoint VS Code holds.
+    const specs = testCase.body && Array.isArray(testCase.body.breakpoints) ? testCase.body.breakpoints : [];
+    for (const spec of specs) {
+      if (spec && spec.id === '$first') {
+        spec.id = vscode.debug.breakpoints.length ? vscode.debug.breakpoints[0].id : 'none';
+      }
+    }
     adapter.calls = [];
     const outcome = await send(endpoint, testCase);
     outcome.adapterCalls = adapter.calls.slice();
+    outcome.uiCommands = ui.executed.slice();
+    if (testCase.then) outcome.then = await send(endpoint, testCase.then);
     results[testCase.name] = outcome;
   }
   // After everything: is the bridge still serving?

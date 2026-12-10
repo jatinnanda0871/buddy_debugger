@@ -165,6 +165,15 @@ class GdbSession:
         self.binary: str | None = None
         self.attached_pid: int | None = None
         self.core_file: str | None = None
+        #: `host:port` (or any other `target remote` argument) while connected
+        #: to a gdbserver, an OpenOCD/J-Link stub, QEMU's gdbstub, ...
+        self.remote_target: str | None = None
+        #: True for `target extended-remote`, where `run` starts a program.
+        self.remote_extended = False
+        #: The inferior's pid as gdb reports it (=thread-group-started). For a
+        #: local program this is a real process here; for a remote target it
+        #: belongs to another machine and must never be signalled locally.
+        self.inferior_pid: int | None = None
 
         # Locals snapshot from the innermost frame at the previous stop, used
         # to diff against the current one. Reset whenever the scope changes
@@ -312,9 +321,10 @@ class GdbSession:
                     await self._raw_write("-exec-interrupt --all")
                     await asyncio.sleep(0.2)
             with contextlib.suppress(Exception):
-                if self.attached_pid is not None and not kill:
+                if (self.attached_pid is not None or self.remote_target) and not kill:
+                    # Leaves an attached process, or a remote board, running.
                     await self.send("-target-detach", timeout=timeout)
-                elif self.binary or self.attached_pid is not None:
+                elif self.binary or self.attached_pid is not None or self.remote_target:
                     await self.send("-target-kill", timeout=timeout)
             with contextlib.suppress(Exception):
                 await self._raw_write("-gdb-exit")
@@ -498,8 +508,13 @@ class GdbSession:
             return
 
         if kind == mi.NOTIFY:
-            if record.message in ("thread-group-exited",):
+            if record.message == "thread-group-started":
+                pid = record.payload.get("pid")
+                if isinstance(pid, str) and pid.isdigit() and 0 < int(pid) < 2**31:
+                    self.inferior_pid = int(pid)
+            elif record.message == "thread-group-exited":
                 self.running = False
+                self.inferior_pid = None
             return
 
     def _peek_console(self) -> str:
@@ -696,19 +711,71 @@ class GdbSession:
         return result, stop
 
     async def interrupt(self, *, timeout: float = 10.0) -> StopEvent | None:
-        """Halt a running inferior (SIGINT via MI, with a POSIX fallback)."""
+        """Halt a running inferior.
+
+        `-exec-interrupt` first. When gdb refuses it, cannot take it (a gdb
+        without async support does not read its input while the program
+        runs), or takes it without the program stopping, a local inferior is
+        interrupted directly: SIGINT on POSIX, DebugBreakProcess on Windows --
+        what gdb's own Ctrl-C does. A remote target is never signalled: its
+        pid belongs to another machine.
+        """
         if not self.running:
             return self.last_stop
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, timeout)
         after = self.stop_cursor()
+        signalled = False
         try:
-            await self.send("-exec-interrupt --all", timeout=timeout)
-        except GdbError:
-            if IS_POSIX and self.attached_pid:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(self.attached_pid, signal.SIGINT)
-        stop = await self.wait_for_stop(timeout, after=after)
+            await self.send("-exec-interrupt --all", timeout=min(max(timeout, 0.1), 5.0))
+        except (GdbError, asyncio.TimeoutError):
+            signalled = self._signal_inferior()
+        # Most targets stop within milliseconds; give gdb's route a fair share
+        # of the budget before falling back.
+        first = (deadline - loop.time()) if signalled else min(deadline - loop.time(), 3.0)
+        stop = await self.wait_for_stop(first, after=after)
+        if stop is None and self.running and not signalled and self._signal_inferior():
+            stop = await self.wait_for_stop(deadline - loop.time(), after=after)
         if stop is None and not self.running:
             # The stop raced ahead of us (e.g. a breakpoint hit just before
             # the interrupt landed): the program is halted all the same.
             return self.last_stop
         return stop
+
+    def _signal_inferior(self) -> bool:
+        """Interrupt the local inferior directly; False if there is none to signal."""
+        if self.remote_target:
+            return False
+        pid = self.attached_pid or self.inferior_pid
+        if not pid:
+            return False
+        if IS_POSIX:
+            try:
+                os.kill(pid, signal.SIGINT)
+            except (ProcessLookupError, PermissionError, OSError):
+                return False
+            return True
+        return _debug_break_process(pid)
+
+
+def _debug_break_process(pid: int) -> bool:
+    """Windows: raise a breakpoint in `pid`, which gdb reports as a stop."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel32.DebugBreakProcess.argtypes = (wintypes.HANDLE,)
+        kernel32.DebugBreakProcess.restype = wintypes.BOOL
+        process_all_access = 0x1F0FFF
+        handle = kernel32.OpenProcess(process_all_access, False, int(pid))
+        if not handle:
+            return False
+        try:
+            return bool(kernel32.DebugBreakProcess(handle))
+        finally:
+            kernel32.CloseHandle(handle)
+    except (OSError, AttributeError, ValueError):
+        return False

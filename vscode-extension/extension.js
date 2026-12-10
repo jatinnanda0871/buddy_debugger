@@ -65,6 +65,40 @@ const OPTIONAL_REQUESTS = {
   writeMemory: 'supportsWriteMemoryRequest',
 };
 
+/**
+ * DAP requests that set the program running. When VS Code itself sends one it
+ * marks the session running in its UI (a simulated `continued` event), but it
+ * does not for requests sent with customRequest -- and adapters such as
+ * cppdbg send no `continued` event of their own. Without help, a continue
+ * from the agent leaves VS Code's UI showing a paused program that is running.
+ */
+const RESUME_REQUESTS = new Set([
+  'continue',
+  'next',
+  'stepIn',
+  'stepOut',
+  'stepBack',
+  'reverseContinue',
+  'goto',
+  'restartFrame',
+]);
+
+/** The VS Code command that sends each resume request through VS Code's own debug UI. */
+const UI_RESUME_COMMANDS = {
+  continue: 'workbench.action.debug.continue',
+  next: 'workbench.action.debug.stepOver',
+  stepIn: 'workbench.action.debug.stepInto',
+  stepOut: 'workbench.action.debug.stepOut',
+  stepBack: 'workbench.action.debug.stepBack',
+  reverseContinue: 'workbench.action.debug.reverseContinue',
+};
+
+/** How long a VS Code command gets to put its request on the wire. */
+const UI_DISPATCH_MS = 1500;
+
+/** What this bridge does, so the Python side can tell it from older ones. */
+const FEATURES = ['resumeTracking', 'uiResume', 'breakpointIds'];
+
 /** @type {http.Server | null} */
 let server = null;
 let token = '';
@@ -96,6 +130,21 @@ const sessions = new Map();
  * @type {Map<string, Record<string, any>>}
  */
 const capabilities = new Map();
+
+/**
+ * Resume requests on their way to each session's adapter, by request seq:
+ * session id -> Map(seq -> {command, epoch}). `epoch` is the session's stop
+ * count when the request went out; a stop that lands before the response
+ * means the program has already halted again.
+ * @type {Map<string, Map<number, {command: string, epoch: number}>>}
+ */
+const inflight = new Map();
+
+/** Resume requests sent through VS Code's UI, waiting to see them go out and be answered. */
+let uiWaiters = [];
+
+/** Stops seen per session, kept apart from `sessions` like `capabilities`. */
+const stopEpochs = new Map();
 
 // ---------------------------------------------------------------------------
 // events
@@ -144,6 +193,28 @@ function trackerFactory() {
   return {
     createDebugAdapterTracker(session) {
       return {
+        onWillReceiveMessage(message) {
+          if (!message || typeof message !== 'object') return;
+          if (message.type !== 'request' || !RESUME_REQUESTS.has(message.command)) return;
+          let pending = inflight.get(session.id);
+          if (!pending) {
+            pending = new Map();
+            inflight.set(session.id, pending);
+          }
+          pending.set(message.seq, {
+            command: message.command,
+            epoch: stopEpochs.get(session.id) || 0,
+          });
+          if (pending.size > 256) pending.delete(pending.keys().next().value);
+          for (const waiter of uiWaiters) {
+            if (waiter.seq === null && waiter.sessionId === session.id && waiter.command === message.command) {
+              waiter.seq = message.seq;
+              waiter.dispatched();
+              break;
+            }
+          }
+        },
+
         onDidSendMessage(message) {
           if (!message || typeof message !== 'object') return;
           if (message.type === 'response' && message.command === 'initialize') {
@@ -152,12 +223,17 @@ function trackerFactory() {
             }
             return;
           }
+          if (message.type === 'response') {
+            resumeAnswered(session, message);
+            return;
+          }
           if (message.type !== 'event') return;
           const body = message.body || {};
           const state = sessions.get(session.id);
 
           switch (message.event) {
             case 'stopped':
+              stopEpochs.set(session.id, (stopEpochs.get(session.id) || 0) + 1);
               if (state) {
                 state.stopped = true;
                 state.lastStop = body;
@@ -252,6 +328,34 @@ function trackerFactory() {
   };
 }
 
+/**
+ * A response from the adapter: if it answers a resume request, the program is
+ * now running -- record that, and tell anyone waiting on it.
+ */
+function resumeAnswered(session, message) {
+  const pending = inflight.get(session.id);
+  const info = pending && pending.get(message.request_seq);
+  if (!info) return;
+  pending.delete(message.request_seq);
+  const epoch = stopEpochs.get(session.id) || 0;
+  if (message.success && epoch === info.epoch) {
+    const state = sessions.get(session.id);
+    if (state) state.stopped = false;
+    const body = message.body && typeof message.body === 'object' ? message.body : {};
+    pushEvent('continued', {
+      sessionId: session.id,
+      command: info.command,
+      allThreadsContinued: body.allThreadsContinued,
+      synthetic: true,
+    });
+  }
+  for (const waiter of uiWaiters) {
+    if (waiter.sessionId === session.id && waiter.seq === message.request_seq) {
+      waiter.answer({ success: !!message.success, message: message.message, body: message.body });
+    }
+  }
+}
+
 // ---------------------------------------------------------------------------
 // session helpers
 // ---------------------------------------------------------------------------
@@ -303,6 +407,7 @@ async function routeStatus() {
   return {
     ok: true,
     lastSeq: seq,
+    features: FEATURES,
     activeSessionId: active ? active.id : null,
     sessions: all,
     workspaceFolders: (vscode.workspace.workspaceFolders || []).map((f) => ({
@@ -346,8 +451,22 @@ async function routeRequest(body) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS;
   timeoutMs = Math.min(timeoutMs, MAX_REQUEST_TIMEOUT_MS);
 
+  if (UI_RESUME_COMMANDS[command]) {
+    const viaUi = await resumeThroughUi(state, command, args, timeoutMs);
+    if (viaUi) return viaUi;
+  }
+
   // A wedged adapter never settles customRequest; without the race this HTTP
   // request -- and the agent waiting on it -- would hang with it.
+  const response = await withTimeout(
+    Promise.resolve(state.session.customRequest(command, args)),
+    timeoutMs,
+    command
+  );
+  return { ok: true, command, body: response === undefined ? null : response };
+}
+
+function withTimeout(promise, timeoutMs, command) {
   let timer = null;
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(
@@ -364,14 +483,73 @@ async function routeRequest(body) {
       timeoutMs
     );
   });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Send a resume request the way VS Code's own Continue / Step buttons do, so
+ * VS Code's UI shows the program running. Returns null when that route does
+ * not apply -- another session or thread has the UI's focus, or VS Code did
+ * not act -- and the caller falls back to customRequest.
+ */
+async function resumeThroughUi(state, command, args, timeoutMs) {
+  const uiCommand = UI_RESUME_COMMANDS[command];
+  if (!uiCommand || !vscode.commands || typeof vscode.commands.executeCommand !== 'function') {
+    return null;
+  }
+  // VS Code's buttons act on the focused, stopped thread of the focused session.
+  if (!state.stopped) return null;
+  const active = vscode.debug.activeDebugSession;
+  if (!active || active.id !== state.session.id) return null;
+  const focused = vscode.debug.activeStackItem;
+  if (focused && focused.session && focused.session.id !== state.session.id) return null;
+  if (
+    focused &&
+    typeof focused.threadId === 'number' &&
+    typeof args.threadId === 'number' &&
+    focused.threadId !== args.threadId
+  ) {
+    return null;
+  }
+
+  const waiter = { sessionId: state.session.id, command, seq: null };
+  let timer = null;
+  // Settles true once the request is seen going to the adapter, false if
+  // VS Code did not send one in time (or the command failed first).
+  const sent = new Promise((resolve) => {
+    waiter.dispatched = () => resolve(true);
+    timer = setTimeout(() => resolve(false), UI_DISPATCH_MS);
+    waiter.failed = () => resolve(false);
+  });
+  const answered = new Promise((resolve) => {
+    waiter.answer = resolve;
+  });
+  uiWaiters.push(waiter);
   try {
-    const response = await Promise.race([
-      Promise.resolve(state.session.customRequest(command, args)),
-      timeout,
-    ]);
-    return { ok: true, command, body: response === undefined ? null : response };
+    // Not awaited: the command settles only once the adapter answers, and a
+    // wedged adapter never does -- the timeout below bounds that wait instead.
+    Promise.resolve()
+      .then(() => vscode.commands.executeCommand(uiCommand))
+      .catch((err) => {
+        log(`${uiCommand} failed: ${err}`);
+        if (waiter.seq === null) waiter.failed();
+      });
+    if (!(await sent)) return null;
+    const result = await withTimeout(answered, timeoutMs, command);
+    if (!result.success) {
+      throw Object.assign(new Error(result.message || `the debug adapter refused '${command}'`), {
+        status: 400,
+      });
+    }
+    return {
+      ok: true,
+      command,
+      via: 'vscode',
+      body: result.body === undefined ? null : result.body,
+    };
   } finally {
     clearTimeout(timer);
+    uiWaiters = uiWaiters.filter((w) => w !== waiter);
   }
 }
 
@@ -494,43 +672,119 @@ async function routeBreakpoints(method, body) {
     vscode.debug.removeBreakpoints(vscode.debug.breakpoints);
     return { ok: true, cleared: true };
   }
+  if (action !== 'add' && action !== 'remove') {
+    throw new Error(`unknown breakpoints action ${JSON.stringify(action)}; use add, remove or clear`);
+  }
 
-  const specs = (body && body.breakpoints) || [];
-  const created = specs.map((spec) => {
-    if (spec.functionName) {
-      return new vscode.FunctionBreakpoint(
-        spec.functionName,
-        spec.enabled !== false,
-        spec.condition,
-        spec.hitCondition,
-        spec.logMessage
-      );
+  const specs = body && body.breakpoints !== undefined ? body.breakpoints : [];
+  if (!Array.isArray(specs)) throw new Error('"breakpoints" must be a list');
+  specs.forEach((spec, i) => checkBreakpointSpec(spec, i, action));
+
+  if (action === 'remove') {
+    // VS Code removes breakpoints by identity: the objects it already holds,
+    // not new ones built from the same file and line (those match nothing).
+    const existing = vscode.debug.breakpoints;
+    const doomed = new Set();
+    const notFound = [];
+    for (const spec of specs) {
+      const matches = existing.filter((bp) => matchesSpec(bp, spec));
+      if (matches.length === 0) notFound.push(spec);
+      for (const bp of matches) doomed.add(bp);
     }
-    if (!spec.file || typeof spec.line !== 'number') {
-      throw new Error(
-        'each breakpoint needs either "functionName", or "file" plus "line"'
-      );
+    if (doomed.size) vscode.debug.removeBreakpoints([...doomed]);
+    return {
+      ok: true,
+      removed: doomed.size,
+      notFound,
+      breakpoints: vscode.debug.breakpoints.map(describeBreakpoint),
+    };
+  }
+
+  const created = specs.map(makeBreakpoint);
+  // Setting a breakpoint where one already is replaces it (a new condition,
+  // say) instead of stacking a second one on the same line.
+  const replaced = vscode.debug.breakpoints.filter((bp) => specs.some((spec) => matchesSpec(bp, spec)));
+  if (replaced.length) vscode.debug.removeBreakpoints(replaced);
+  vscode.debug.addBreakpoints(created);
+  return {
+    ok: true,
+    replaced: replaced.length,
+    breakpoints: vscode.debug.breakpoints.map(describeBreakpoint),
+  };
+}
+
+function checkBreakpointSpec(spec, i, action) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new Error(`breakpoints[${i}] must be an object`);
+  }
+  if (action === 'remove' && spec.id !== undefined && spec.id !== null) {
+    if (typeof spec.id !== 'string' && typeof spec.id !== 'number') {
+      throw new Error(`breakpoints[${i}].id must be a string`);
     }
-    const uri = vscode.Uri.file(spec.file);
-    const position = new vscode.Position(Math.max(0, spec.line - 1), 0);
-    return new vscode.SourceBreakpoint(
-      new vscode.Location(uri, position),
+    return;
+  }
+  if (spec.functionName !== undefined && spec.functionName !== null) {
+    if (typeof spec.functionName !== 'string' || !spec.functionName.trim()) {
+      throw new Error(`breakpoints[${i}].functionName must be a non-empty string`);
+    }
+    return;
+  }
+  if (typeof spec.file !== 'string' || !spec.file.trim() || !Number.isInteger(spec.line) || spec.line < 1) {
+    throw new Error(
+      `breakpoints[${i}] needs either "functionName", or "file" plus a "line" of 1 or more` +
+        (action === 'remove' ? ', or an "id" from the breakpoint list' : '')
+    );
+  }
+}
+
+/** An absolute path for a breakpoint's file; relative ones are taken from the first workspace folder. */
+function resolveFile(file) {
+  if (path.isAbsolute(file)) return file;
+  const folders = vscode.workspace.workspaceFolders || [];
+  return folders.length ? path.join(folders[0].uri.fsPath, file) : path.resolve(file);
+}
+
+function sameFile(a, b) {
+  const left = path.normalize(a);
+  const right = path.normalize(b);
+  // Windows and macOS file systems are case-insensitive by default.
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    return left.toLowerCase() === right.toLowerCase();
+  }
+  return left === right;
+}
+
+function matchesSpec(bp, spec) {
+  if (spec.id !== undefined && spec.id !== null) return String(bp.id) === String(spec.id);
+  if (spec.functionName) {
+    return bp instanceof vscode.FunctionBreakpoint && bp.functionName === spec.functionName;
+  }
+  if (!(bp instanceof vscode.SourceBreakpoint)) return false;
+  return (
+    bp.location.range.start.line + 1 === spec.line &&
+    sameFile(bp.location.uri.fsPath, vscode.Uri.file(resolveFile(spec.file)).fsPath)
+  );
+}
+
+function makeBreakpoint(spec) {
+  if (spec.functionName) {
+    return new vscode.FunctionBreakpoint(
+      spec.functionName,
       spec.enabled !== false,
       spec.condition,
       spec.hitCondition,
       spec.logMessage
     );
-  });
-
-  if (action === 'remove') {
-    vscode.debug.removeBreakpoints(created);
-  } else {
-    vscode.debug.addBreakpoints(created);
   }
-  return {
-    ok: true,
-    breakpoints: vscode.debug.breakpoints.map(describeBreakpoint),
-  };
+  const uri = vscode.Uri.file(resolveFile(spec.file));
+  const position = new vscode.Position(spec.line - 1, 0);
+  return new vscode.SourceBreakpoint(
+    new vscode.Location(uri, position),
+    spec.enabled !== false,
+    spec.condition,
+    spec.hitCondition,
+    spec.logMessage
+  );
 }
 
 function describeBreakpoint(bp) {
@@ -816,6 +1070,8 @@ function activate(context) {
     vscode.debug.onDidTerminateDebugSession((session) => {
       sessions.delete(session.id);
       capabilities.delete(session.id);
+      inflight.delete(session.id);
+      stopEpochs.delete(session.id);
       pushEvent('sessionTerminated', { sessionId: session.id, name: session.name });
     })
   );

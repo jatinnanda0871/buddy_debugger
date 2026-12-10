@@ -59,6 +59,22 @@ _recording = False
 _breakpoint: dict[str, str] = {}
 
 
+#: `target remote` state: what the session is connected to, if anything,
+#: and the breakpoint condition-evaluation mode. Target-side evaluation is
+#: only possible while connected, like a real gdbserver.
+_remote: dict[str, str] = {}
+_cond_eval = {"mode": "auto"}
+
+#: What `set architecture` accepts here; anything else is an unknown item,
+#: as with a host-only gdb asked for another CPU.
+KNOWN_ARCHITECTURES = ("arm", "armv7", "aarch64", "i386", "i386:x86-64", "riscv:rv32", "auto")
+
+#: Set by `-exec-interrupt` when "@@deafinterrupt" was evaluated: gdb then
+#: acknowledges interrupts without the program stopping, like a busy stub,
+#: so only an out-of-band signal can halt it.
+_deaf = {"on": False}
+
+
 def _reset_breakpoint() -> None:
     _breakpoint.clear()
     _breakpoint.update(
@@ -114,8 +130,73 @@ def main() -> int:
             emit(f"{token}^exit")
             return 0
 
+        if command.startswith("-gdb-set architecture"):
+            arch = command[len("-gdb-set architecture") :].strip()
+            if not arch:
+                emit(
+                    f'{token}^error,msg="Requires an argument. Valid arguments are '
+                    + ", ".join(KNOWN_ARCHITECTURES) + '."'
+                )
+            elif arch in KNOWN_ARCHITECTURES:
+                emit(f"{token}^done")
+            else:
+                emit(f'{token}^error,msg="Undefined item: \\"{arch}\\"."')
+            prompt()
+            continue
+
+        if command.startswith("-gdb-set breakpoint condition-evaluation"):
+            mode = command.split()[-1]
+            if mode == "target" and not _remote:
+                emit(
+                    '&"warning: Target does not support breakpoint condition '
+                    'evaluation.\\nUsing host evaluation mode instead.\\n"'
+                )
+                mode = "host"
+            _cond_eval["mode"] = mode
+            emit(f"{token}^done")
+            prompt()
+            continue
+
+        if command.startswith("-gdb-show breakpoint condition-evaluation"):
+            emit(f'{token}^done,value="{_cond_eval["mode"]}"')
+            prompt()
+            continue
+
         if command.startswith("-gdb-set") or command == "-enable-pretty-printing":
             emit(f"{token}^done")
+            prompt()
+            continue
+
+        if command.startswith("-target-select"):
+            parts = command.split(None, 2)
+            where = parts[2] if len(parts) > 2 else ""
+            if "refused" in where or where.startswith('"'):
+                emit(f'{token}^error,msg="{where.strip(chr(34))}: Connection refused."')
+                prompt()
+                continue
+            _remote.update(kind=parts[1], target=where)
+            emit('=thread-group-started,id="i1",pid="42"')
+            emit(
+                '*stopped,frame={addr="0x0001017c",func="_start",args=[],'
+                'file="start.c",fullname="/tmp/start.c",line="3",arch="armv7"},'
+                'thread-id="1",stopped-threads="all"'
+            )
+            emit(f"{token}^connected")
+            prompt()
+            continue
+
+        if command.startswith("-target-download"):
+            emit(f'{token}^done,address="0x8000",load-size="1024",transfer-rate="8192"')
+            prompt()
+            continue
+
+        if command.startswith("-break-delete"):
+            number = command[len("-break-delete") :].strip()
+            if _breakpoint and number == _breakpoint.get("number"):
+                _breakpoint.clear()
+                emit(f"{token}^done")
+            else:
+                emit(f'{token}^error,msg="No breakpoint number {number}."')
             prompt()
             continue
 
@@ -131,6 +212,11 @@ def main() -> int:
 
         if command.startswith("-break-insert"):
             _reset_breakpoint()
+            if " -c " in command:
+                _breakpoint["cond"] = _unquote(command.split(" -c ", 1)[1].rsplit(" ", 1)[0])
+                # Like gdb: conditions go to the target only when the
+                # breakpoint is inserted, at the next resume.
+                _breakpoint["evaluated-by"] = "host"
             emit(f"{token}^done,bkpt={{{_format_bkpt(_breakpoint)}}}")
             prompt()
             continue
@@ -183,6 +269,7 @@ def main() -> int:
             continue
 
         if command.startswith("-exec-run"):
+            emit('=thread-group-started,id="i1",pid="4242"')
             emit(f"{token}^running")
             emit('*running,thread-id="all"')
             prompt()
@@ -220,6 +307,8 @@ def main() -> int:
             continue
 
         if command.startswith("-exec-continue"):
+            if _remote and _cond_eval["mode"] == "target" and "cond" in _breakpoint:
+                _breakpoint["evaluated-by"] = "target"
             emit(f"{token}^running")
             emit('*running,thread-id="all"')
             prompt()
@@ -229,6 +318,8 @@ def main() -> int:
         if command.startswith("-exec-interrupt"):
             emit(f"{token}^done")
             prompt()
+            if _deaf["on"]:
+                continue  # acknowledged, but the program keeps running
             delayed_stop(
                 0.05,
                 '*stopped,reason="signal-received",signal-name="SIGINT",'
@@ -313,6 +404,11 @@ def main() -> int:
             # tests can reproduce each way a real gdb can let a caller down.
             if "@@malformed" in command:
                 emit(f'{token}^done,value="unterminated')
+                prompt()
+                continue
+            if "@@deafinterrupt" in command:
+                _deaf["on"] = True
+                emit(f'{token}^done,value="0"')
                 prompt()
                 continue
             if "@@die" in command:

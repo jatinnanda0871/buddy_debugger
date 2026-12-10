@@ -41,12 +41,35 @@ irm https://raw.githubusercontent.com/jatinnanda0871/buddy_debugger/main/install
 This installs the `buddy-debugger` server (with uv, pipx, or a private venv)
 and the VS Code bridge extension, then prints the server's path. It does not
 change your MCP client's config; for that, see the next section. Re-run it to
-upgrade. Two optional settings:
+upgrade, including over an older `gdb-mcp` install: it removes the old
+extension itself, but uninstall the old server first (`pip uninstall gdb-mcp`)
+and point your MCP client at `buddy-debugger`. After installing, it runs
+`buddy-debugger --check`, which loads the server and lists its tools, and
+stops with the error if the server can't start. Optional settings:
 
 | Variable | Effect |
 | --- | --- |
 | `BUDDY_DEBUGGER_REF` | Pin a branch or tag |
 | `BUDDY_DEBUGGER_NO_EXTENSION=1` | Skip the extension |
+
+### Uninstall
+
+```bash
+# Linux / macOS / WSL
+curl -fsSL https://raw.githubusercontent.com/jatinnanda0871/buddy_debugger/main/uninstall.sh | sh
+```
+
+```powershell
+# Windows
+irm https://raw.githubusercontent.com/jatinnanda0871/buddy_debugger/main/uninstall.ps1 | iex
+```
+
+Or run `uninstall.sh` / `uninstall.ps1` from a checkout.
+This removes the server (uv tool, pipx or the private venv), the VS Code
+extension (including pre-rename `gdb-mcp-bridge` copies) and
+`~/.buddy-debugger`. It leaves your MCP client's config alone and prints the
+command to remove the server from it, e.g.
+`claude mcp remove --scope user buddy-debugger`.
 
 The `gdb_*` tools need `gdb` on `PATH` (or `GDB_PATH`); the `vsc_*` tools don't.
 
@@ -121,6 +144,36 @@ vsc_exec(operation="step") … vsc_session(operation="terminate")
 **Post-mortem.** For example `gdb_session(operation="load_core", binary=…, core=…)`,
 then `gdb_inspect`.
 
+**Embedded and cross-architecture targets (ARM, AArch64, RISC-V, ...).**
+Connect to whatever serves the GDB remote protocol (OpenOCD, J-Link,
+pyOCD, gdbserver, QEMU) with a gdb that knows the target CPU:
+
+```
+gdb_session(operation="connect", target="localhost:3333", binary="fw.elf",
+            gdb_path="arm-none-eabi-gdb")        → halted at the current PC
+gdb_breakpoint(operation="set", location="isr_uart", condition="len > 64",
+               condition_evaluation="target")    → condition runs on the target
+gdb_exec(operation="continue")
+```
+
+A distribution's plain `gdb` usually knows only the host CPU. Use
+`gdb-multiarch` or the toolchain's own gdb, passed as `gdb_path` or set in
+`GDB_PATH`. Asking a host-only gdb for another architecture fails with a
+message that says this. `architecture`, `endian` and `sysroot` (on `start` and
+`connect`) cover binaries gdb can't identify by itself. Use `download=true` to
+load or flash the binary, and `extended=true` for `gdbserver --multi`, where
+`gdb_exec run` starts programs. Memory, registers, disassembly, breakpoints,
+watchpoints and writes work the same as on the host.
+
+**Let it run, then stop it.** `continue` and `run` take
+`wait_for_stop=false` to return as soon as the program is moving. Then call
+`interrupt` (`pause` under VS Code) to halt it wherever it is, or
+`wait_stop` to collect the next stop. `interrupt` also works when a
+`continue` timed out. If gdb's own interrupt doesn't stop a local program, it
+signals the program directly (SIGINT on Linux/macOS, a debug break on
+Windows). It never signals a remote target, whose process IDs belong to another
+machine.
+
 ## Tools
 
 There are eight tools, the same four groups on each backend. Each takes an
@@ -129,8 +182,8 @@ backends use the same names and arguments on both.
 
 | Tool | Operations |
 | --- | --- |
-| `gdb_session` | `start`, `stop`, `status`, `attach`, `load_core`, `record` |
-| `gdb_exec` | `run`, `continue`, `interrupt`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
+| `gdb_session` | `start`, `stop`, `status`, `attach`, `connect`, `load_core`, `record` |
+| `gdb_exec` | `run`, `continue`, `interrupt`, `wait_stop`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
 | `gdb_breakpoint` | `set`, `watch`, `list`, `delete`, `enable`, `disable`, `modify` |
 | `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
 | `vsc_session` | `status` (call this first), `configs`, `launch`, `terminate` |
@@ -144,7 +197,21 @@ targets open at once.
 Behaviour worth knowing:
 
 - **Resume and step operations wait for the real stop.** On timeout they
-  report `state: "running"`; they never invent a stop.
+  report `state: "running"`; they never invent a stop. `wait_for_stop=false`
+  returns at once instead.
+- **VS Code's UI follows the agent.** A `continue` or step from the agent goes
+  through VS Code's own Continue/Step command where it can, so the editor
+  shows the program running rather than still paused. `pause` on a program
+  that is already stopped returns at once.
+- **Deleting VS Code breakpoints** matches the ones VS Code already holds,
+  by file and line, function name, or an `id` from `list`. It reports any that
+  matched nothing. Setting a breakpoint on a line that already has one
+  replaces it, so `set` also changes a condition.
+- **Conditions can run on the target.** `condition_evaluation="target"` on
+  `gdb_breakpoint` `set`/`modify` sends conditions to a remote stub such as
+  gdbserver. A breakpoint whose condition is false then never stops the
+  target, which matters on a hot path or a slow link. gdb falls back to host
+  evaluation, with a warning, where the target can't do it.
 - **Every stop reports the whole picture:** reason, thread, frame, source lines
   and locals. Repeated stops in the same function return only the locals that
   changed.
@@ -197,8 +264,9 @@ issues a new token) **/ Copy Endpoint Info**.
   memory order (at most 64 KiB) and reads them back. `gdb_inspect`'s
   `set_var` refuses values that call functions in the target; under VS Code
   that depends on the debug session's own settings.
-- `gdb_session` `stop` detaches rather than kills; pass `kill=true` to kill.
-  `attach` freezes the target until you continue it.
+- `gdb_session` `stop` detaches rather than kills, from an attached process
+  or a remote target alike; pass `kill=true` to kill. `attach` and `connect`
+  freeze the target until you continue it.
 - `record` (needed for the `reverse-*` operations) is slow. Start it after
   stepping past calls into code without line info, such as `strlen`, or a
   single step can take minutes.
@@ -231,7 +299,11 @@ pip install -e '.[dev]' && pytest -q
 
 Unit, protocol and contract tests run anywhere. The tests in `tests/live/`
 drive real gdb (they skip unless `gdb` and `clang++` are present) and real
-VS Code (they need `BUDDY_DEBUGGER_LIVE_BRIDGE=1`). The contract tests check
+VS Code (they need `BUDDY_DEBUGGER_LIVE_BRIDGE=1`).
+`tests/live/test_live_remote.py` debugs 32-bit ARM and AArch64 programs under
+QEMU with `gdb-multiarch`, and checks target-side conditions against
+`gdbserver`. It skips unless those tools and the cross linkers
+(`arm-linux-gnueabihf-ld`, `aarch64-linux-gnu-ld`) are present. The contract tests check
 that `extension.js`, the fake bridge and the Python client agree, route for
 route; `test_extension_js.py` runs the real `extension.js` under Node (skipped
 without `node`). The `test_negative_*` files throw malformed, out-of-range and

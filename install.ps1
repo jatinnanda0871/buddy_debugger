@@ -5,7 +5,8 @@
 # Same steps as install.sh: fetch the source into ~\.buddy-debugger\src, install the
 # `buddy-debugger` server (uv, else pipx, else a private venv), install the VS Code
 # bridge extension from that source. It does not touch your MCP client's config --
-# see the README for that. Re-running it upgrades in place. Optional knobs:
+# see the README for that. Re-running it upgrades in place; uninstall.ps1 removes it.
+# Optional knobs:
 # $env:BUDDY_DEBUGGER_REF, $env:BUDDY_DEBUGGER_NO_EXTENSION=1.
 $ErrorActionPreference = 'Stop'
 
@@ -71,6 +72,27 @@ if (Have uv) {
 }
 if (-not (Test-Path $Bin)) { $Bin = (Get-Command buddy-debugger -ErrorAction SilentlyContinue).Source }
 if (-not $Bin) { throw 'installed, but could not find the buddy-debugger executable' }
+# Installing is not starting: catch a set of libraries that cannot run the
+# server (an SDK beside a pydantic newer than it supports, say) here. Empty
+# stdin: a server from before --check would otherwise wait for an MCP client.
+$CheckDir = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
+New-Item -ItemType Directory $CheckDir | Out-Null
+try {
+    $In = Join-Path $CheckDir 'in'; $Out = Join-Path $CheckDir 'out'; $Err = Join-Path $CheckDir 'err'
+    New-Item -ItemType File $In | Out-Null
+    $proc = Start-Process -FilePath $Bin -ArgumentList '--check' -NoNewWindow -Wait -PassThru `
+        -RedirectStandardInput $In -RedirectStandardOutput $Out -RedirectStandardError $Err
+    $checkExit = $proc.ExitCode
+    $CheckOut = @(Get-Content $Out | Where-Object { $_ })
+    $Check = $CheckOut + @(Get-Content $Err | Where-Object { $_ })
+} finally {
+    Remove-Item -Recurse -Force $CheckDir
+}
+if ($checkExit -ne 0) {
+    $Check | Select-Object -Last 8 | ForEach-Object { Write-Host $_ }
+    throw 'installed, but the server does not start (buddy-debugger --check failed; output above). Please report it, with that output, at https://github.com/jatinnanda0871/buddy_debugger/issues'
+}
+if ($CheckOut) { Say ($CheckOut | Select-Object -Last 1) }
 Say "Server: $Bin"
 
 if (-not (Have gdb)) {
