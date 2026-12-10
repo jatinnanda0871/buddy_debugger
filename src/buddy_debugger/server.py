@@ -617,6 +617,56 @@ GDB_INSPECT_OPS: dict[str, dict[str, Any]] = {
 }
 
 
+
+#: Shared by gdb_inspect and vsc_inspect: the two state-changing operations.
+_ALLOW_WRITES = {
+    "type": "boolean",
+    "default": False,
+    "description": "Must be true for write_memory / set_var: they change the live program.",
+}
+
+
+def _write_ops(address_help: str, set_var_note: str) -> dict[str, dict[str, Any]]:
+    return {
+        "write_memory": {
+            "description": (
+                "Overwrite raw bytes in the target's memory, then read them back. "
+                "Requires allow_writes=true. At most 64 KiB per call."
+            ),
+            "properties": {
+                "address": {"type": "string", "description": address_help},
+                "data": {
+                    "type": "string",
+                    "description": "Bytes in memory order as hex: 'deadbeef', '0x2a000000' or 'de ad'.",
+                },
+                "allow_writes": _ALLOW_WRITES,
+            },
+            "required": ["address", "data"],
+        },
+        "set_var": {
+            "description": (
+                "Assign a value to a variable, field or element: expression='cfg.retries', "
+                "value='5'. Returns the new value. Requires allow_writes=true. " + set_var_note
+            ),
+            "properties": {
+                "expression": {"type": "string"},
+                "value": {"type": "string", "description": "The new value, as a C/C++ expression."},
+                "allow_writes": _ALLOW_WRITES,
+            },
+            "required": ["expression", "value"],
+        },
+    }
+
+
+GDB_INSPECT_OPS.update(
+    _write_ops(
+        # Same text as operation=memory: fields share one merged schema entry.
+        "Any GDB expression: '0x7fff...', '&buf', '$sp', 'pkt->payload'",
+        "Function calls in the value are refused, as in eval.",
+    )
+)
+
+
 async def _dispatch_gdb_inspect(
     dbg: Debugger, operation: str, session: str, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -637,6 +687,10 @@ async def _dispatch_gdb_inspect(
             return await dbg.registers(session=session, **args)
         case "memory":
             return await dbg.read_memory(session=session, **args)
+        case "write_memory":
+            return await dbg.write_memory(session=session, **args)
+        case "set_var":
+            return await dbg.set_variable(session=session, **args)
         case "globals":
             if "max_results" in args:
                 args["limit"] = args.pop("max_results")
@@ -905,6 +959,16 @@ VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
 }
 
 
+VSC_INSPECT_OPS.update(
+    _write_ops(
+        # Same text as operation=memory: fields share one merged schema entry.
+        "Hex address, a `pc` from operation=backtrace, or an expression.",
+        "Uses DAP setExpression, or gdb's `set var` on cppdbg. write_memory needs "
+        "an adapter that supports writeMemory.",
+    )
+)
+
+
 async def _dispatch_vsc_inspect(
     vsc: VSCodeDebugger, operation: str, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -929,6 +993,12 @@ async def _dispatch_vsc_inspect(
             if "address" in args:
                 args["memory_reference"] = args.pop("address")
             return await vsc.read_memory(**args)
+        case "write_memory":
+            if "address" in args:
+                args["memory_reference"] = args.pop("address")
+            return await vsc.write_memory(**args)
+        case "set_var":
+            return await vsc.set_variable(**args)
         case "globals":
             return await vsc.list_globals(**args)
         case "raw":

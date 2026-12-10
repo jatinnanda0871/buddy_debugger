@@ -479,3 +479,82 @@ async def test_unreachable_bridge_is_a_bridge_error():
     await server.wait_closed()
     with pytest.raises(BridgeError, match="cannot reach"):
         await BridgeClient({"token": "t", "port": port}).call("GET", "/status", timeout=PROMPT)
+
+
+# -- writes: write_memory / set_var -----------------------------------------------
+
+
+@pytest.mark.parametrize("allow", [False, None, "true", 1], ids=repr)
+async def test_vsc_writes_need_explicit_opt_in(bridge, allow):
+    stopped_session(bridge, capabilities=None)
+    debugger = VSCodeDebugger(hex_output=False)
+    with pytest.raises(ValueError, match="allow_writes=true"):
+        await debugger.write_memory("0x1000", "00", allow_writes=allow)
+    with pytest.raises(ValueError, match="allow_writes=true"):
+        await debugger.set_variable("x", "1", allow_writes=allow)
+    assert bridge.dap_calls == []
+
+
+async def test_vsc_write_memory_sends_base64_bytes(bridge):
+    import base64
+
+    stopped_session(bridge, capabilities={"supportsWriteMemoryRequest": True})
+    bridge.dap_responses["writeMemory"] = {"bytesWritten": 4}
+    result = await VSCodeDebugger(hex_output=False).write_memory(
+        "0x1000", "de ad be ef", allow_writes=True
+    )
+    command, args = bridge.dap_calls[-1]
+    assert command == "writeMemory"
+    assert base64.b64decode(args["data"]) == bytes.fromhex("deadbeef")
+    assert args["memoryReference"] == "0x1000" and args["allowPartial"] is False
+    assert result["bytes_written"] == 4
+
+
+async def test_vsc_write_memory_on_adapter_without_it_evaluates_nothing(bridge):
+    stopped_session(bridge, capabilities={"supportsReadMemoryRequest": True})
+    with pytest.raises(BridgeError, match="does not support the 'writeMemory'"):
+        await VSCodeDebugger(hex_output=False).write_memory("&buf", "00", allow_writes=True)
+    assert bridge.dap_calls == []
+
+
+@pytest.mark.parametrize("data", ["", "abc", "zz", 5, None, "00" * (64 * 1024 + 1)], ids=lambda d: repr(d)[:16])
+async def test_vsc_write_memory_bad_data_sends_nothing(bridge, data):
+    stopped_session(bridge, capabilities=None)
+    with pytest.raises(ValueError, match="data"):
+        await VSCodeDebugger(hex_output=False).write_memory("0x1000", data, allow_writes=True)
+    assert bridge.dap_calls == []
+
+
+async def test_vsc_set_var_uses_set_expression_when_offered(bridge):
+    stopped_session(bridge, capabilities={"supportsSetExpression": True})
+    bridge.dap_responses["setExpression"] = {"value": "5"}
+    result = await VSCodeDebugger(hex_output=False).set_variable("x", "5", allow_writes=True)
+    command, args = bridge.dap_calls[-1]
+    assert command == "setExpression"
+    assert args["expression"] == "x" and args["value"] == "5" and args["frameId"] == 7
+    assert result["value"] == "5"
+
+
+async def test_vsc_set_var_on_cppdbg_falls_back_to_gdb_set_var(bridge):
+    stopped_session(bridge, capabilities={"supportsSetExpression": False})
+    await VSCodeDebugger(hex_output=False).set_variable("cfg.retries", "5", allow_writes=True)
+    expressions = [a.get("expression") for c, a in bridge.dap_calls if c == "evaluate"]
+    assert "-exec set var (cfg.retries) = (5)" in expressions
+    assert "setExpression" not in [c for c, _ in bridge.dap_calls]
+
+
+async def test_vsc_set_var_without_any_route_is_a_clear_error(bridge):
+    stopped_session(bridge, capabilities={"supportsSetExpression": False}, type="cppvsdbg")
+    with pytest.raises(BridgeError, match="neither setExpression nor a GDB console"):
+        await VSCodeDebugger(hex_output=False).set_variable("x", "1", allow_writes=True)
+    assert bridge.dap_calls == []
+
+
+@pytest.mark.parametrize("bad", ["\n", "\r", "\x00"], ids=repr)
+@pytest.mark.parametrize("field", ["expression", "value"])
+async def test_vsc_set_var_refuses_control_characters(bridge, field, bad):
+    stopped_session(bridge, capabilities=None)
+    args = {"expression": "x", "value": "1", field: f"a{bad}python"}
+    with pytest.raises(ValueError):
+        await VSCodeDebugger(hex_output=False).set_variable(allow_writes=True, **args)
+    assert bridge.dap_calls == []

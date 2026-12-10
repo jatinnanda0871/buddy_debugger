@@ -436,3 +436,122 @@ async def test_string_args_are_passed_as_written(dbg):
     clear(dbg)
     await dbg.run(args='a "b c" d', timeout=10)
     assert '-exec-arguments a "b c" d' in written(dbg)
+
+
+# -- writes: write_memory / set_var ---------------------------------------------------
+
+NOT_OPTED_IN = [False, None, "true", 1, "yes"]
+
+
+@pytest.mark.parametrize("allow", NOT_OPTED_IN, ids=repr)
+async def test_write_memory_needs_explicit_opt_in(dbg, allow):
+    clear(dbg)
+    with pytest.raises(ValueError, match="allow_writes=true"):
+        await dbg.write_memory("&x", "00", allow_writes=allow)
+    assert written(dbg) == []
+
+
+@pytest.mark.parametrize("allow", NOT_OPTED_IN, ids=repr)
+async def test_set_var_needs_explicit_opt_in(dbg, allow):
+    clear(dbg)
+    with pytest.raises(ValueError, match="allow_writes=true"):
+        await dbg.set_variable("x", "1", allow_writes=allow)
+    assert written(dbg) == []
+
+
+@pytest.mark.parametrize(
+    "data",
+    ["", "0x", "abc", "zz", "de ad b", "0xg0", "--", "0\x000", 1234, None, ["00"], "00" * (64 * 1024 + 1)],
+    ids=lambda d: repr(d)[:20],
+)
+async def test_write_memory_data_must_be_whole_hex_bytes(dbg, data):
+    clear(dbg)
+    with pytest.raises(ValueError, match="data"):
+        await dbg.write_memory("&x", data, allow_writes=True)
+    assert written(dbg) == []
+
+
+@pytest.mark.parametrize(
+    "data,expected",
+    [("deadbeef", "deadbeef"), ("0xDEADBEEF", "deadbeef"), ("de ad\tbe ef", "deadbeef"), ("00", "00")],
+)
+async def test_write_memory_normalises_hex(dbg, data, expected):
+    clear(dbg)
+    result = await dbg.write_memory("&x", data, allow_writes=True)
+    assert f'-data-write-memory-bytes "&x" "{expected}"' in written(dbg)
+    assert result["bytes_written"] == len(expected) // 2
+
+
+@pytest.mark.parametrize("label,value,quoted", AWKWARD, ids=[a[0] for a in AWKWARD])
+async def test_write_memory_address_is_quoted(dbg, label, value, quoted):
+    clear(dbg)
+    await dbg.write_memory(value, "00", allow_writes=True)
+    assert any(w.startswith(f"-data-write-memory-bytes {quoted} ") for w in written(dbg))
+
+
+async def test_write_memory_reads_back_what_it_wrote(dbg):
+    clear(dbg)
+    result = await dbg.write_memory("&x", "48656c6c6f210001", allow_writes=True)
+    assert written(dbg)[-1] == '-data-read-memory-bytes "&x" 8'
+    assert result["readback"] == "48656c6c6f210001" and result["verified"] is True
+
+
+async def test_write_to_unwritable_memory_is_a_gdb_error(dbg):
+    from buddy_debugger.session import GdbError
+
+    with pytest.raises(GdbError, match="Cannot access memory"):
+        await dbg.write_memory("0", "00", allow_writes=True)
+
+
+@pytest.mark.parametrize("bad", CONTROL, ids=CONTROL_IDS)
+@pytest.mark.parametrize("field", ["address", "expression", "value"])
+async def test_write_operations_refuse_control_characters(dbg, field, bad):
+    clear(dbg)
+    with pytest.raises(ValueError):
+        if field == "address":
+            await dbg.write_memory(f"&x{bad}", "00", allow_writes=True)
+        elif field == "expression":
+            await dbg.set_variable(f"x{bad}", "1", allow_writes=True)
+        else:
+            await dbg.set_variable("x", f"1{bad}", allow_writes=True)
+    assert written(dbg) == []
+
+
+@pytest.mark.parametrize("expression,value", [("", "1"), ("x", ""), ("  ", "1"), ("x", "   "), (1, "1"), ("x", 2)])
+async def test_set_var_needs_both_sides(dbg, expression, value):
+    clear(dbg)
+    with pytest.raises(ValueError):
+        await dbg.set_variable(expression, value, allow_writes=True)
+    assert written(dbg) == []
+
+
+@pytest.mark.parametrize(
+    "expression,value,sent",
+    [
+        ("x", "5", '"(x) = (5)"'),
+        ("cfg.name[0]", "'A'", "\"(cfg.name[0]) = ('A')\""),
+        ("s", '"hi"', '"(s) = (\\"hi\\")"'),
+        ("a, b", "3", '"(a, b) = (3)"'),
+    ],
+)
+async def test_set_var_sends_one_parenthesised_assignment(dbg, expression, value, sent):
+    clear(dbg)
+    await dbg.set_variable(expression, value, allow_writes=True)
+    assert written(dbg) == [f"-data-evaluate-expression {sent}"]
+
+
+async def test_set_var_never_opens_the_function_call_window(dbg):
+    gdb = dbg.sessions["default"]
+    clear(dbg)
+    await asyncio.gather(
+        dbg.evaluate("f()", allow_function_calls=True),
+        dbg.set_variable("x", "g()", allow_writes=True),
+    )
+    window_open = False
+    for line in gdb.written:
+        if line.endswith("may-call-functions on"):
+            window_open = True
+        elif line.endswith("may-call-functions off"):
+            window_open = False
+        elif "(x) = (g())" in line:
+            assert not window_open, "set_var ran with function calls allowed"

@@ -197,3 +197,62 @@ async def test_eval_of_a_function_call_is_refused_by_default(stopped_in_parse_he
     # The window closed again.
     with pytest.raises(GdbError):
         await stopped_in_parse_header.evaluate('(unsigned long)strlen("abc")')
+
+
+# -- writes ----------------------------------------------------------------------------
+
+
+async def test_write_memory_changes_what_the_program_sees(stopped_in_parse_header):
+    dbg = stopped_in_parse_header
+    result = await dbg.write_memory("&g_connection_count", "2a000000", allow_writes=True)
+    assert result["verified"] is True
+    value = await dbg.evaluate("g_connection_count")
+    assert value["value"] in ("42", "0x2a")
+
+
+async def test_write_memory_refuses_without_opt_in(stopped_in_parse_header):
+    with pytest.raises(ValueError, match="allow_writes"):
+        await stopped_in_parse_header.write_memory("&g_connection_count", "00000000")
+    value = await stopped_in_parse_header.evaluate("g_connection_count")
+    assert value["value"] in ("17", "0x11")
+
+
+async def test_write_to_address_zero_is_an_error_not_a_crash(stopped_in_parse_header):
+    with pytest.raises(GdbError, match="Cannot access memory"):
+        await stopped_in_parse_header.write_memory("0", "00", allow_writes=True)
+    await still_answers(stopped_in_parse_header)
+
+
+async def test_set_var_on_a_local_a_global_and_an_array_element(stopped_in_parse_header):
+    dbg = stopped_in_parse_header
+    assert (await dbg.set_variable("limit", "7", allow_writes=True))["value"] in ("7", "0x7")
+    assert (await dbg.evaluate("limit"))["value"] in ("7", "0x7")
+    await dbg.set_variable("g_retries", "9", allow_writes=True)
+    assert (await dbg.evaluate("g_retries"))["value"] in ("9", "0x9")
+    await dbg.set_variable("g_hostname[0]", "'X'", allow_writes=True)
+    assert "Xrod-db-01" in (await dbg.evaluate("g_hostname"))["value"]
+
+
+async def test_set_var_takes_effect_when_the_program_continues(debugger, target_binary):
+    await debugger.start(binary=target_binary)
+    await debugger.set_breakpoint("parse_header")
+    await debugger.run(stop_at_main=False, timeout=60)
+    # limit=1 makes parse_header take its error path and return -1.
+    await debugger.set_variable("limit", "1", allow_writes=True)
+    await debugger.step("finish", timeout=30)
+    returned = await debugger.evaluate("$")
+    assert returned["value"] in ("-1", "0xffffffff")
+
+
+@pytest.mark.parametrize(
+    "expression,value,message",
+    [
+        ("3", "4", "not an lvalue"),
+        ("no_such_variable", "1", "No symbol"),
+        ("limit", "(unsigned long)strlen(\"abc\")", "may-call-functions"),
+    ],
+)
+async def test_set_var_failures_are_gdb_errors(stopped_in_parse_header, expression, value, message):
+    with pytest.raises(GdbError, match=message):
+        await stopped_in_parse_header.set_variable(expression, value, allow_writes=True)
+    await still_answers(stopped_in_parse_header)

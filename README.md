@@ -132,11 +132,11 @@ backends use the same names and arguments on both.
 | `gdb_session` | `start`, `stop`, `status`, `attach`, `load_core`, `record` |
 | `gdb_exec` | `run`, `continue`, `interrupt`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
 | `gdb_breakpoint` | `set`, `watch`, `list`, `delete`, `enable`, `disable`, `modify` |
-| `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
+| `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
 | `vsc_session` | `status` (call this first), `configs`, `launch`, `terminate` |
 | `vsc_exec` | `continue`, `next`, `step`, `finish`, `pause`, `wait_stop` |
 | `vsc_breakpoint` | `list`, `set`, `delete`, `clear` |
-| `vsc_inspect` | `backtrace`, `frame`, `eval`, `threads`, `memory`, `globals`, `disassemble`, `program_output`, `raw` |
+| `vsc_inspect` | `backtrace`, `frame`, `eval`, `threads`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `program_output`, `raw` |
 
 `gdb_*` tools also take an optional `session` name, so you can hold several
 targets open at once.
@@ -192,6 +192,11 @@ issues a new token) **/ Copy Endpoint Info**.
 ## Safety
 
 - `eval` blocks inferior function calls unless you pass `allow_function_calls=true`.
+- `write_memory` and `set_var` change the live program, so they refuse to run
+  unless you pass `allow_writes=true`. `write_memory` takes hex bytes in
+  memory order (at most 64 KiB) and reads them back. `gdb_inspect`'s
+  `set_var` refuses values that call functions in the target; under VS Code
+  that depends on the debug session's own settings.
 - `gdb_session` `stop` detaches rather than kills; pass `kill=true` to kill.
   `attach` freezes the target until you continue it.
 - `record` (needed for the `reverse-*` operations) is slow. Start it after

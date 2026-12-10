@@ -265,6 +265,14 @@ def main() -> int:
             prompt()
             continue
 
+        if command.startswith("-data-write-memory-bytes"):
+            if '"0"' in command:
+                emit(f'{token}^error,msg="Cannot access memory at address 0x0"')
+            else:
+                emit(f"{token}^done")
+            prompt()
+            continue
+
         if command.startswith("-data-read-memory-bytes"):
             emit(
                 f'{token}^done,memory=[{{begin="0x1000",offset="0x0",'

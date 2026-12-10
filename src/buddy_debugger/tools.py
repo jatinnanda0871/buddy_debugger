@@ -34,6 +34,8 @@ MAX_FRAMES = 10_000
 MAX_INSTRUCTIONS = 5_000
 MAX_SOURCE_LINES = 2_000
 MAX_GLOBALS = 10_000
+#: Largest single memory write; a write is a deliberate patch, not a bulk copy.
+MAX_WRITE_BYTES = 64 * 1024
 #: Concurrent gdb processes per Debugger; each one is a real subprocess.
 MAX_SESSIONS = 16
 
@@ -283,6 +285,33 @@ def _join_args(args: list[str] | str) -> str:
     if os.name == "nt":
         return subprocess.list2cmdline(items)
     return " ".join(shlex.quote(a) for a in items)
+
+
+def require_writes(allow_writes: Any, what: str) -> None:
+    """Refuse a mutation unless the caller opted in, like allow_function_calls."""
+    if allow_writes is not True:
+        raise ValueError(
+            f"{what} changes the live program's state. Re-run with "
+            "allow_writes=true if that is intended."
+        )
+
+
+def hex_bytes(data: Any, field: str = "data") -> bytes:
+    """Bytes from a hex string: 'deadbeef', '0xdeadbeef' or 'de ad be ef'."""
+    if not isinstance(data, str):
+        raise ValueError(f"{field} must be a hex string such as 'deadbeef'")
+    text = "".join(data.split())
+    if text[:2].lower() == "0x":
+        text = text[2:]
+    if not text or len(text) % 2 or any(c not in "0123456789abcdefABCDEF" for c in text):
+        raise ValueError(
+            f"{field} must be an even number of hex digits such as 'deadbeef' "
+            "(bytes in memory order), optionally prefixed with 0x"
+        )
+    raw = bytes.fromhex(text)
+    if len(raw) > MAX_WRITE_BYTES:
+        raise ValueError(f"{field} is {len(raw)} bytes; the limit per write is {MAX_WRITE_BYTES}")
+    return raw
 
 
 def _breakpoint_number(number: Any) -> int:
@@ -942,6 +971,57 @@ class Debugger:
         if names:
             table = {k: v for k, v in table.items() if k in set(names)}
         return {"registers": table}
+
+    async def write_memory(
+        self,
+        address: str,
+        data: str,
+        *,
+        session: str = "default",
+        allow_writes: bool = False,
+    ) -> dict[str, Any]:
+        """Write raw bytes at an address, then read them back."""
+        require_writes(allow_writes, "write_memory")
+        raw = hex_bytes(data)
+        gdb = self.get(session)
+        quoted = mi_quote(address, "address")
+        async with gdb.eval_lock:  # the address is an expression
+            await gdb.send(f'-data-write-memory-bytes {quoted} "{raw.hex()}"')
+            back = await gdb.send(f"-data-read-memory-bytes {quoted} {len(raw)}")
+        blocks = _as_list(back.payload.get("memory"))
+        readback = "".join(str(b.get("contents", "")) for b in blocks if isinstance(b, dict))
+        return {
+            "address": address,
+            "bytes_written": len(raw),
+            "readback": truncate(readback, 4000),
+            "verified": readback.lower() == raw.hex(),
+        }
+
+    async def set_variable(
+        self,
+        expression: str,
+        value: str,
+        *,
+        session: str = "default",
+        allow_writes: bool = False,
+    ) -> dict[str, Any]:
+        """Assign `value` to the lvalue `expression` (a variable, field, element...).
+
+        Inferior function calls stay blocked: a value like `f()` is refused,
+        exactly as in evaluate() without allow_function_calls.
+        """
+        require_writes(allow_writes, "set_var")
+        for text, field in ((expression, "expression"), (value, "value")):
+            if not single_line(text, field).strip():
+                raise ValueError(f"{field} must be a non-empty expression")
+        gdb = self.get(session)
+        quoted = mi_quote(f"({expression}) = ({value})", "expression")
+        async with gdb.eval_lock:
+            result = await gdb.send(f"-data-evaluate-expression {quoted}")
+        return {
+            "expression": expression,
+            "value": truncate(str(result.payload.get("value", "")), 8000),
+        }
 
     async def read_memory(
         self,

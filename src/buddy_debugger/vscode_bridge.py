@@ -28,6 +28,8 @@ from .tools import (
     MAX_TIMEOUT,
     WORD_SIZES,
     build_word_rows,
+    hex_bytes,
+    require_writes,
     render_rows,
     source_context,
     truncate,
@@ -1152,6 +1154,76 @@ class VSCodeDebugger:
             "rows": rows,
             "dump": truncate(render_rows(rows), 8000),
         }
+
+    async def write_memory(
+        self, memory_reference: str, data: str, *, allow_writes: bool = False
+    ) -> dict[str, Any]:
+        """Write raw bytes through DAP writeMemory."""
+        require_writes(allow_writes, "write_memory")
+        raw = hex_bytes(data)
+        # Before resolving the address: that evaluates an expression, and an
+        # adapter without writeMemory should be refused without side effects.
+        await self._require_capability("writeMemory")
+        reference = await self._resolve_address(memory_reference)
+        result = await self._dap(
+            "writeMemory",
+            {
+                "memoryReference": reference,
+                "offset": 0,
+                "data": base64.b64encode(raw).decode("ascii"),
+                "allowPartial": False,
+            },
+        )
+        written = (result or {}).get("bytesWritten")
+        return {
+            "address": reference,
+            "bytes_written": len(raw) if written is None else written,
+        }
+
+    async def set_variable(
+        self,
+        expression: str,
+        value: str,
+        *,
+        allow_writes: bool = False,
+        frame_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Assign `value` to `expression` in the stopped frame.
+
+        DAP setExpression where the adapter offers it; on cppdbg, which does
+        not, gdb's own `set var` through the -exec escape.
+        """
+        require_writes(allow_writes, "set_var")
+        for text, field in ((expression, "expression"), (value, "value")):
+            if not single_line(text, field).strip():
+                raise ValueError(f"{field} must be a non-empty expression")
+        if frame_id is not None:
+            frame_id = bounded_int(frame_id, "frame_id", 0, 2**53)
+        session = await self._active_session()
+        capabilities = (session or {}).get("capabilities")
+        if isinstance(capabilities, dict) and capabilities.get("supportsSetExpression"):
+            if frame_id is None:
+                frame_id = await self._top_frame_id()
+            args: dict[str, Any] = {"expression": expression, "value": value}
+            if frame_id is not None:
+                args["frameId"] = frame_id
+            result = await self._dap("setExpression", args)
+            return {
+                "expression": expression,
+                "value": truncate(str((result or {}).get("value", "")), 8000),
+            }
+        if (session or {}).get("type") in GDB_BACKED_TYPES:
+            await self.exec_gdb(
+                f"set var ({expression}) = ({value})",
+                tool_name="vsc_inspect(operation='set_var')",
+            )
+            after = await self.evaluate(expression)
+            return {"expression": expression, "value": after["value"]}
+        kind = (session or {}).get("type") or "this"
+        raise BridgeError(
+            f"the {kind!r} debug adapter supports neither setExpression nor a "
+            "GDB console, so set_var cannot assign here."
+        )
 
     async def list_globals(
         self, *, pattern: str | None = None, include_values: bool = False
