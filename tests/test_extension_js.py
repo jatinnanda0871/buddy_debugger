@@ -43,6 +43,16 @@ INITIALIZE = {
 }
 
 
+STOPPED = {
+    "type": "event",
+    "event": "stopped",
+    "body": {"reason": "breakpoint", "threadId": 1, "allThreadsStopped": True},
+}
+
+#: A source file path in the platform's own form.
+SRC = os.path.join(os.path.abspath(os.sep), "proj", "src", "main.c")
+
+
 def request(command: Any = None, args: Any = None, **extra: Any) -> dict[str, Any]:
     body: dict[str, Any] = {}
     if command is not None:
@@ -83,6 +93,10 @@ def where(predicate: Callable[[dict], bool], what: str) -> Callable[[dict], None
         assert predicate(outcome), f"expected {what}: {outcome}"
 
     return check
+
+
+def running(outcome: dict) -> None:
+    assert outcome["json"]["sessions"][0]["stopped"] is False, outcome
 
 
 def fast(limit_ms: int) -> Callable[[dict], None]:
@@ -168,6 +182,92 @@ CASES: list[tuple[str, dict, list[Callable[[dict], None]]]] = [
     ("launch without workspace", {"path": "/launch", "body": {"name": "x"}},
      [error_mentions(400, "workspace")]),
     ("stop with junk body", {"path": "/stop", "rawBody": "[]"}, [status_is(200)]),
+    # -- resumes keep VS Code's UI and the bridge's state in step ----------------------
+    ("status advertises resume tracking", {"method": "GET", "path": "/status"},
+     [ok, where(lambda o: "resumeTracking" in o["json"]["features"], "the feature flag")]),
+    ("agent continue goes through VS Code's own command",
+     {**request("continue", {"threadId": 1}), "adapterMessages": [STOPPED]},
+     [ok, where(lambda o: o["json"].get("via") == "vscode", "the UI route"),
+      where(lambda o: o["uiCommands"] == ["workbench.action.debug.continue"], "the continue command"),
+      where(lambda o: o["adapterCalls"] == ["continue"], "exactly one continue")]),
+    ("after an agent continue the session reads as running",
+     {"method": "GET", "path": "/status"}, [ok, running]),
+    ("the continue left a continued event",
+     {"method": "GET", "path": "/events?since=0"},
+     [ok, where(lambda o: any(e["type"] == "continued" and e.get("command") == "continue"
+                              for e in o["json"]["events"]), "a continued event")]),
+    ("agent step goes through VS Code's own command",
+     {**request("next", {"threadId": 1}), "adapterMessages": [STOPPED]},
+     [ok, where(lambda o: o["uiCommands"] == ["workbench.action.debug.stepOver"], "stepOver"),
+      where(lambda o: o["adapterCalls"] == ["next"], "exactly one next")]),
+    ("continue while running uses customRequest", request("continue", {"threadId": 1}),
+     [ok, where(lambda o: o["uiCommands"] == [] and o["adapterCalls"] == ["continue"], "a direct request")]),
+    ("continue still marks running when the UI does nothing",
+     {**request("continue", {"threadId": 1}), "adapterMessages": [STOPPED], "uiMode": "inert",
+      "then": {"method": "GET", "path": "/status"}},
+     [ok, fast(6000), where(lambda o: o["adapterCalls"] == ["continue"], "exactly one continue"),
+      where(lambda o: o["then"]["json"]["sessions"][0]["stopped"] is False, "running afterwards")]),
+    ("continue falls back when the UI command fails",
+     {**request("continue", {"threadId": 1}), "adapterMessages": [STOPPED], "uiMode": "throws"},
+     [ok, fast(6000), where(lambda o: o["adapterCalls"] == ["continue"], "exactly one continue")]),
+    ("continue for an unfocused thread uses customRequest",
+     {**request("continue", {"threadId": 1}), "adapterMessages": [STOPPED], "focusedThread": 7},
+     [ok, where(lambda o: o["uiCommands"] == [] and o["adapterCalls"] == ["continue"], "a direct request")]),
+    ("a refused continue is an error and the program stays stopped",
+     {**request("continue", {"threadId": 1}), "adapterMessages": [STOPPED], "refuseResume": True,
+      "then": {"method": "GET", "path": "/status"}},
+     [error_mentions(400, "not stopped"),
+      where(lambda o: o["then"]["json"]["sessions"][0]["stopped"] is True, "still stopped")]),
+    ("the user's own Continue button marks the session running",
+     {"method": "GET", "path": "/status", "adapterMessages": [STOPPED], "trackerTraffic": [
+         {"will": {"type": "request", "seq": 1, "command": "continue", "arguments": {"threadId": 1}}},
+         {"did": {"type": "response", "request_seq": 1, "command": "continue", "success": True}}]},
+     [ok, running]),
+    ("a stop before the step's response leaves the session stopped",
+     {"method": "GET", "path": "/status", "trackerTraffic": [
+         {"will": {"type": "request", "seq": 2, "command": "next", "arguments": {"threadId": 1}}},
+         {"did": STOPPED},
+         {"did": {"type": "response", "request_seq": 2, "command": "next", "success": True}}]},
+     [ok, where(lambda o: o["json"]["sessions"][0]["stopped"] is True, "still stopped")]),
+    ("a response to an unknown request is ignored",
+     {"method": "GET", "path": "/status", "trackerTraffic": [
+         {"did": {"type": "response", "request_seq": 999999, "command": "continue", "success": True}},
+         {"did": {"type": "response", "command": "continue", "success": True}},
+         {"will": {"type": "request", "command": "continue"}},
+         {"will": None}, {"did": None}, {"will": "junk"}]},
+     [ok, where(lambda o: o["json"]["sessions"][0]["stopped"] is True, "still stopped")]),
+    # -- deleting breakpoints actually deletes them --------------------------------------
+    ("add a source breakpoint",
+     {"path": "/breakpoints", "body": {"breakpoints": [{"file": SRC, "line": 10}]}},
+     [ok, where(lambda o: len(o["json"]["breakpoints"]) == 1, "one breakpoint")]),
+    ("setting the same line again replaces it",
+     {"path": "/breakpoints", "body": {"breakpoints": [{"file": SRC, "line": 10, "condition": "i > 2"}]}},
+     [ok, where(lambda o: len(o["json"]["breakpoints"]) == 1, "still one breakpoint"),
+      where(lambda o: o["json"]["breakpoints"][0]["condition"] == "i > 2", "the new condition"),
+      where(lambda o: o["json"]["replaced"] == 1, "one replaced")]),
+    ("delete it by file and line",
+     {"path": "/breakpoints", "body": {"action": "remove", "breakpoints": [{"file": SRC, "line": 10}]}},
+     [ok, where(lambda o: o["json"]["removed"] == 1 and o["json"]["breakpoints"] == [], "it is gone")]),
+    ("add two more", {"path": "/breakpoints", "body": {"breakpoints": [
+        {"file": SRC, "line": 20}, {"functionName": "parse_header"}]}},
+     [ok, where(lambda o: len(o["json"]["breakpoints"]) == 2, "two breakpoints")]),
+    ("delete a function breakpoint by name",
+     {"path": "/breakpoints", "body": {"action": "remove", "breakpoints": [{"functionName": "parse_header"}]}},
+     [ok, where(lambda o: o["json"]["removed"] == 1 and len(o["json"]["breakpoints"]) == 1, "one left")]),
+    ("delete by id from the list",
+     {"path": "/breakpoints", "body": {"action": "remove", "breakpoints": [{"id": "$first"}]}},
+     [ok, where(lambda o: o["json"]["removed"] == 1 and o["json"]["breakpoints"] == [], "none left")]),
+    ("deleting what is not there reports it",
+     {"path": "/breakpoints", "body": {"action": "remove", "breakpoints": [{"file": SRC, "line": 99}]}},
+     [ok, where(lambda o: o["json"]["removed"] == 0 and len(o["json"]["notFound"]) == 1, "notFound")]),
+    ("delete with a bad line", {"path": "/breakpoints", "body": {
+        "action": "remove", "breakpoints": [{"file": SRC, "line": 0}]}}, [error_mentions(400, "line")]),
+    ("delete with a non-object", {"path": "/breakpoints", "body": {
+        "action": "remove", "breakpoints": ["x"]}}, [error_mentions(400, "object")]),
+    ("delete with a bad id", {"path": "/breakpoints", "body": {
+        "action": "remove", "breakpoints": [{"id": {"a": 1}}]}}, [error_mentions(400, "id")]),
+    ("unknown breakpoint action", {"path": "/breakpoints", "body": {"action": "explode"}},
+     [error_mentions(400, "action")]),
 ]
 
 

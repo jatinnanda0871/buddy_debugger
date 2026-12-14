@@ -73,6 +73,9 @@ class FakeBridge:
         #: Appended verbatim to every /events answer: junk a buggy or
         #: future bridge might send, to test the client tolerates it.
         self.extra_events: list[Any] = []
+        #: What /status advertises, as the extension's FEATURES; set to None
+        #: to play a bridge from before these existed.
+        self.features: list[str] | None = ["resumeTracking", "uiResume", "breakpointIds"]
 
         #: every DAP command the client sent, for assertions
         self.dap_calls: list[tuple[str, dict[str, Any]]] = []
@@ -219,13 +222,16 @@ class FakeBridge:
         self, method: str, path: str, query: dict[str, str], body: dict[str, Any]
     ) -> dict[str, Any]:
         if path == "/status":
-            return {
+            status = {
                 "ok": True,
                 "lastSeq": self.seq,
                 "activeSessionId": self.active_session_id,
                 "sessions": self.sessions,
                 "workspaceFolders": self.workspace_folders,
             }
+            if self.features is not None:
+                status["features"] = self.features
+            return status
 
         if path == "/request":
             # Same validation, capability gate and timeout as routeRequest().
@@ -315,6 +321,16 @@ class FakeBridge:
                 self.breakpoints.clear()
             elif action == "add":
                 self.breakpoints.extend(body.get("breakpoints", []))
+            elif action == "remove":
+                doomed = body.get("breakpoints", [])
+                held = list(self.breakpoints)
+                self.breakpoints = [b for b in held if b not in doomed]
+                return {
+                    "ok": True,
+                    "removed": len(held) - len(self.breakpoints),
+                    "notFound": [d for d in doomed if d not in held],
+                    "breakpoints": self.breakpoints,
+                }
             return {"ok": True, "breakpoints": self.breakpoints}
 
         raise RuntimeError(f"unknown route {path}")

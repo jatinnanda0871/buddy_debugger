@@ -8,7 +8,8 @@
 # 3. installs the Buddy Debugger Bridge VS Code extension from that source
 #
 # It does not touch your MCP client's config -- see the README for that.
-# Re-running it upgrades in place. Knobs (all optional):
+# Re-running it upgrades in place; uninstall.sh removes it again.
+# Knobs (all optional):
 #   BUDDY_DEBUGGER_REF=<branch|tag>   what to install (default: main)
 #   BUDDY_DEBUGGER_NO_EXTENSION=1     skip the VS Code extension
 set -eu
@@ -65,6 +66,15 @@ else
 fi
 [ -x "$BIN" ] || BIN="$(command -v "$NAME" || true)"
 [ -n "$BIN" ] || die "installed, but could not find the $NAME executable"
+# Installing is not starting: catch a set of libraries that cannot run the
+# server (an SDK beside a pydantic newer than it supports, say) here. Empty
+# stdin: a server from before --check would otherwise wait for an MCP client.
+if ! CHECK="$("$BIN" --check </dev/null 2>&1)"; then
+    printf '%s\n' "$CHECK" | tail -n 8 >&2
+    die "installed, but the server does not start ($NAME --check failed; output above). Please report it, with that output, at https://github.com/jatinnanda0871/buddy_debugger/issues"
+fi
+OK_LINE="$(printf '%s\n' "$CHECK" | grep ': ok (' | tail -n 1 || true)"
+[ -z "$OK_LINE" ] || say "$OK_LINE"
 say "Server: $BIN"
 
 have gdb || warn "gdb is not on PATH -- the gdb_* tools need it (set GDB_PATH to point at one). The vsc_* tools work without it."

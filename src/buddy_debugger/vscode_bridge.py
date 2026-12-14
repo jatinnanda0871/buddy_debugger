@@ -292,6 +292,20 @@ def _started_at(info: dict[str, Any]) -> float:
     return float(value)
 
 
+def _active_from(raw: dict[str, Any]) -> dict[str, Any] | None:
+    """The active session's entry in a /status answer, if any."""
+    active_id = raw.get("activeSessionId")
+    sessions = raw.get("sessions")
+    return next(
+        (
+            s
+            for s in (sessions if isinstance(sessions, list) else [])
+            if isinstance(s, dict) and s.get("id") == active_id
+        ),
+        None,
+    )
+
+
 def _seq_of(value: Any, default: int = 0) -> int:
     """An event sequence number from the bridge, tolerating junk."""
     if isinstance(value, bool):
@@ -618,6 +632,7 @@ class VSCodeDebugger:
         *,
         thread_id: int | None = None,
         timeout: float = 30.0,
+        wait_for_stop: bool = True,
     ) -> dict[str, Any]:
         if kind not in RESUME_COMMANDS:
             raise ValueError(
@@ -627,10 +642,32 @@ class VSCodeDebugger:
         if thread_id is not None:
             thread_id = bounded_int(thread_id, "thread_id", 0, 2**31 - 1)
         client = self.client()
-        before = _seq_of((await client.status()).get("lastSeq", 0))
+        raw = await client.status()
+        before = _seq_of(raw.get("lastSeq", 0))
+        command = RESUME_COMMANDS[kind]
+        if command == "pause":
+            active = _active_from(raw)
+            # Only a bridge that tracks resumes keeps `stopped` accurate; an
+            # older one leaves it true after any continue it did not see.
+            features = raw.get("features")
+            tracks_resumes = isinstance(features, list) and "resumeTracking" in features
+            if tracks_resumes and active is not None and active.get("stopped"):
+                # DAP pause on a halted program does nothing, and waiting for
+                # a `stopped` event that never comes would sit out the timeout.
+                out = await self.status()
+                out["note"] = "The program was already stopped; nothing was paused."
+                return out
         if thread_id is None:
             thread_id = await self._current_thread_id()
-        await self._dap(RESUME_COMMANDS[kind], {"threadId": thread_id})
+        await self._dap(command, {"threadId": thread_id})
+        if not wait_for_stop and command != "pause":
+            return {
+                "state": "running",
+                "note": (
+                    "Resumed without waiting. Call vsc_exec(operation='wait_stop') "
+                    "to wait for the next stop, or vsc_exec(operation='pause') to halt it."
+                ),
+            }
         event, _seq = await self._await_stop(before, timeout)
         return await self._describe_event(event, running_hint=True)
 

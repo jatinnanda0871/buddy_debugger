@@ -42,6 +42,15 @@ MAX_SESSIONS = 16
 #: `record` methods gdb accepts (`record full`, `record btrace pt`, ...).
 _RECORD_METHOD = re.compile(r"^[a-z][a-z-]*( [a-z][a-z-]*)?$")
 
+#: `set architecture` names: arm, armv7e-m, aarch64, i386:x86-64, riscv:rv32,
+#: mips:isa32r2, powerpc:e500, ...
+_ARCH_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:+-]{0,63}$")
+ENDIANNESS = ("auto", "little", "big")
+#: gdb's `set breakpoint condition-evaluation` modes.
+CONDITION_EVALUATION = ("auto", "host", "target")
+#: Longest `target remote` argument accepted (host:port, a serial device, a pipe).
+MAX_TARGET_LEN = 1024
+
 STEP_KINDS = {
     "step": "-exec-step",
     "next": "-exec-next",
@@ -314,6 +323,33 @@ def hex_bytes(data: Any, field: str = "data") -> bytes:
     return raw
 
 
+def _note_evaluation(out: dict[str, Any], bkpt: dict[str, Any], asked: Any) -> None:
+    """Say where a condition asked to run on the target will actually run.
+
+    gdb downloads a condition when it inserts the breakpoint, which is at the
+    next resume -- so right after `set` the breakpoint still reads
+    evaluated-by="host" even on a target that will evaluate it.
+    """
+    unsupported = "condition_evaluation_warning" in out
+    where = "host" if unsupported else bkpt.get("evaluated-by")
+    if where:
+        out["condition_evaluated_by"] = where
+    if asked != "target" or where == "target":
+        return
+    if unsupported:
+        out["note"] = (
+            "This target cannot evaluate breakpoint conditions, so gdb evaluates "
+            "them on the host (only remote stubs such as gdbserver can)."
+        )
+    else:
+        out["note"] = (
+            "The condition is sent to the target when gdb inserts the breakpoint, "
+            "at the next continue or step; gdb_breakpoint(operation='list') then "
+            "shows evaluated-by. If it still says host, the target could not "
+            "evaluate this condition (convenience variables, complex types)."
+        )
+
+
 def _breakpoint_number(number: Any) -> int:
     if isinstance(number, str) and number.strip().isdigit():
         number = int(number.strip())
@@ -349,12 +385,12 @@ class Debugger:
             lock = self._session_locks[name] = asyncio.Lock()
         return lock
 
-    async def _ensure_session(self, name: str) -> GdbSession:
+    async def _ensure_session(self, name: str, *, gdb_path: str | None = None) -> GdbSession:
         """Get the session, starting one if it does not exist yet.
 
-        attach and load_core read like complete operations -- they name the
-        target themselves -- so requiring a separate start first is a trap.
-        They open their own session instead.
+        attach, load_core and connect read like complete operations -- they
+        name the target themselves -- so requiring a separate start first is a
+        trap. They open their own session instead.
         """
         existing = self.sessions.get(name)
         if existing is not None and existing.alive:
@@ -366,8 +402,63 @@ class Debugger:
             if existing is not None and existing.alive:
                 return existing
             self.sessions.pop(name, None)
-            await self._start_locked(session=name)
+            await self._start_locked(session=name, gdb_path=gdb_path)
         return self.get(name)
+
+    async def _configure_target(
+        self,
+        gdb: GdbSession,
+        *,
+        architecture: str | None = None,
+        endian: str | None = None,
+        sysroot: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply cross-debugging settings: architecture, byte order, sysroot.
+
+        A gdb only knows the architectures it was built for. A distribution's
+        plain `gdb` is usually host-only (x86), so an ARM, RISC-V, ... target
+        needs `gdb-multiarch` or the toolchain's own gdb (`arm-none-eabi-gdb`,
+        `aarch64-linux-gnu-gdb`) -- pass it as gdb_path or GDB_PATH.
+        """
+        out: dict[str, Any] = {}
+        if sysroot is not None:
+            path = single_line(sysroot, "sysroot").strip()
+            if not path:
+                raise ValueError("sysroot must be a non-empty path")
+            # CLI form: `set sysroot` takes the rest of the line verbatim, so
+            # a path with spaces needs no quoting.
+            await gdb.console(f"set sysroot {path}")
+            out["sysroot"] = path
+        if endian is not None:
+            if endian not in ENDIANNESS:
+                raise ValueError(f"endian must be one of: {', '.join(ENDIANNESS)}; got {endian!r}"[:200])
+            await gdb.send(f"-gdb-set endian {endian}")
+            out["endian"] = endian
+        if architecture is not None:
+            if not isinstance(architecture, str) or not _ARCH_NAME.match(architecture):
+                raise ValueError(
+                    "architecture must be a gdb architecture name such as 'arm', "
+                    f"'aarch64', 'riscv:rv64' or 'auto'; got {architecture!r}"[:200]
+                )
+            try:
+                await gdb.send(f"-gdb-set architecture {architecture}")
+            except GdbError as exc:
+                known = ""
+                with contextlib.suppress(GdbError, asyncio.TimeoutError):
+                    # With no argument gdb lists every name it accepts.
+                    result = await gdb.send("-gdb-set architecture", raise_on_error=False)
+                    known = str(result.record.error_message or "")
+                raise ValueError(
+                    f"{gdb.gdb_path!r} does not support architecture {architecture!r} "
+                    f"({exc}). A host-only gdb cannot debug other CPUs: use "
+                    "gdb-multiarch or the toolchain's gdb (e.g. arm-none-eabi-gdb, "
+                    "aarch64-linux-gnu-gdb) via gdb_path or the GDB_PATH variable."
+                    + (f" This gdb knows: {truncate(known, 1500)}" if known else "")
+                ) from exc
+        if out or architecture is not None:
+            with contextlib.suppress(GdbError, asyncio.TimeoutError):
+                out["architecture"] = (await gdb.console("show architecture")).strip()
+        return out
 
     async def start(
         self,
@@ -378,6 +469,9 @@ class Debugger:
         cwd: str | None = None,
         gdb_path: str | None = None,
         use_init_file: bool = False,
+        architecture: str | None = None,
+        endian: str | None = None,
+        sysroot: str | None = None,
     ) -> dict[str, Any]:
         async with self._lock_for(session):
             return await self._start_locked(
@@ -387,6 +481,9 @@ class Debugger:
                 cwd=cwd,
                 gdb_path=gdb_path,
                 use_init_file=use_init_file,
+                architecture=architecture,
+                endian=endian,
+                sysroot=sysroot,
             )
 
     async def _start_locked(
@@ -398,6 +495,9 @@ class Debugger:
         cwd: str | None = None,
         gdb_path: str | None = None,
         use_init_file: bool = False,
+        architecture: str | None = None,
+        endian: str | None = None,
+        sysroot: str | None = None,
     ) -> dict[str, Any]:
         """The body of `start`, run while holding `_lock_for(session)`.
 
@@ -435,6 +535,18 @@ class Debugger:
         with contextlib.suppress(GdbError):
             out["gdb_version"] = (await gdb.console("show version")).strip().splitlines()[0]
 
+        try:
+            out.update(
+                await self._configure_target(
+                    gdb, architecture=architecture, endian=endian, sysroot=sysroot
+                )
+            )
+        except BaseException:
+            # A session that could not be set up as asked is not left behind.
+            self.sessions.pop(session, None)
+            with contextlib.suppress(Exception):
+                await gdb.close()
+            raise
         if binary:
             out.update(await self.load_binary(binary, args=args, session=session))
         return out
@@ -482,6 +594,85 @@ class Debugger:
             out["stop"] = await self.status(session=session)
         return out
 
+    async def connect(
+        self,
+        target: str,
+        *,
+        session: str = "default",
+        extended: bool = False,
+        binary: str | None = None,
+        download: bool = False,
+        architecture: str | None = None,
+        endian: str | None = None,
+        sysroot: str | None = None,
+        gdb_path: str | None = None,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        """Connect to a remote target: gdbserver, OpenOCD, J-Link, QEMU's gdbstub...
+
+        This is how an embedded or cross target is debugged -- an ARM board
+        behind OpenOCD, an aarch64 Linux box running gdbserver. `target` is
+        whatever `target remote` takes: `host:port`, `/dev/ttyUSB0`, or a
+        `| command` pipe. `download` flashes/loads the binary (gdb's `load`).
+        """
+        if not isinstance(target, str):
+            raise ValueError(f"target must be a string such as 'localhost:3333', got {type(target).__name__}")
+        target = single_line(target, "target").strip()
+        if not target:
+            raise ValueError("target must be non-empty, e.g. 'localhost:3333' or '/dev/ttyUSB0'")
+        if len(target) > MAX_TARGET_LEN:
+            raise ValueError(f"target is {len(target)} characters; the limit is {MAX_TARGET_LEN}")
+        timeout = bounded_float(timeout, "timeout", 1, MAX_TIMEOUT)
+        if download and not binary:
+            existing = self.sessions.get(session)
+            if existing is None or not existing.binary:
+                raise ValueError("download=true needs a binary to load onto the target")
+        gdb = await self._ensure_session(session, gdb_path=gdb_path)
+        if gdb.remote_target:
+            raise ValueError(
+                f"Session {session!r} is already connected to {gdb.remote_target!r}. "
+                "Call gdb_session(operation='stop') first, or use another session name."
+            )
+        out: dict[str, Any] = {"session": session}
+        out.update(
+            await self._configure_target(
+                gdb, architecture=architecture, endian=endian, sysroot=sysroot
+            )
+        )
+        if binary:
+            out.update(await self.load_binary(binary, session=session))
+        kind = "extended-remote" if extended else "remote"
+        gdb.drain_stops()
+        after = gdb.stop_cursor()
+        # Not mi_quote()d: -target-select hands its arguments to `target`
+        # verbatim, quotes included ("localhost:3333" would not resolve).
+        await gdb.send(f"-target-select {kind} {target}", timeout=timeout)
+        gdb.remote_target = target
+        gdb.remote_extended = bool(extended)
+        out.update({"target": target, "mode": kind})
+        if download:
+            loaded = await gdb.send("-target-download", timeout=max(timeout, 600.0))
+            out["download"] = {
+                k: v for k, v in loaded.payload.items() if isinstance(v, (str, int))
+            } or "done"
+        # Connecting halts the target; the stop usually lands before ^connected.
+        stop = await gdb.wait_for_stop(2.0, after=after)
+        gdb.drain_stops()
+        if stop is not None or gdb.last_stop is not None:
+            out["stop"] = await describe_stop(stop or gdb.last_stop, running=gdb.running)
+        else:
+            out["stop"] = {
+                "state": "connected",
+                "note": (
+                    "No program is running on the target yet. With extended=true, "
+                    "start one with gdb_exec(operation='run')."
+                ),
+            }
+        if "architecture" not in out:
+            with contextlib.suppress(GdbError, asyncio.TimeoutError):
+                out["architecture"] = (await gdb.console("show architecture")).strip()
+        return out
+
     async def load_core(
         self, binary: str, core: str, *, session: str = "default"
     ) -> dict[str, Any]:
@@ -510,7 +701,7 @@ class Debugger:
         gdb = self.sessions.pop(session, None)
         if gdb is None:
             return {"session": session, "status": "no such session"}
-        was_attached = gdb.attached_pid
+        was_attached = gdb.attached_pid is not None or bool(gdb.remote_target)
         await gdb.close(kill=kill)
         return {
             "session": session,
@@ -529,6 +720,8 @@ class Debugger:
             "attached_pid": gdb.attached_pid,
             "core_file": gdb.core_file,
         }
+        if gdb.remote_target:
+            out["remote_target"] = gdb.remote_target
         if gdb.running:
             out["state"] = "running"
             out["note"] = "Call gdb_exec(operation='interrupt') to halt and inspect."
@@ -555,9 +748,17 @@ class Debugger:
         args: list[str] | str | None = None,
         stop_at_main: bool = True,
         timeout: float = DEFAULT_STOP_TIMEOUT,
+        wait_for_stop: bool = True,
     ) -> dict[str, Any]:
         gdb = self.get(session)
         timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        if gdb.remote_target and not gdb.remote_extended:
+            raise ValueError(
+                f"This session is connected to {gdb.remote_target!r} with `target "
+                "remote`, where the program is already loaded and halted: use "
+                "gdb_exec(operation='continue'). To start programs on the target, "
+                "connect with extended=true (gdbserver --multi)."
+            )
         if not gdb.binary:
             raise ValueError(
                 "No binary loaded. Call gdb_session(operation='start') with a binary first."
@@ -566,20 +767,66 @@ class Debugger:
             await gdb.send(f"-exec-arguments {_join_args(args)}")
         command = "-exec-run --start" if stop_at_main else "-exec-run"
         try:
+            if not wait_for_stop:
+                return await self._resume_nowait(gdb, command)
             _result, stop = await gdb.execute(command, stop_timeout=timeout)
         except GdbError:
             if not stop_at_main:
                 raise
             # --start needs a `main`; retry plainly for stripped/odd binaries.
+            if not wait_for_stop:
+                return await self._resume_nowait(gdb, "-exec-run")
             _result, stop = await gdb.execute("-exec-run", stop_timeout=timeout)
         return await self._exec_result(gdb, stop)
 
     async def cont(
-        self, *, session: str = "default", timeout: float = DEFAULT_STOP_TIMEOUT
+        self,
+        *,
+        session: str = "default",
+        timeout: float = DEFAULT_STOP_TIMEOUT,
+        wait_for_stop: bool = True,
     ) -> dict[str, Any]:
         gdb = self.get(session)
         timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        if not wait_for_stop:
+            return await self._resume_nowait(gdb, "-exec-continue")
         _result, stop = await gdb.execute("-exec-continue", stop_timeout=timeout)
+        return await self._exec_result(gdb, stop)
+
+    async def _resume_nowait(self, gdb: GdbSession, command: str) -> dict[str, Any]:
+        """Start the program moving and return at once, without waiting for a stop.
+
+        The stop is not lost: wait_stop() picks it up later, and interrupt()
+        halts the program in the meantime.
+        """
+        gdb.drain_stops()
+        await gdb.send(command, timeout=20)
+        out: dict[str, Any] = {
+            "state": "running",
+            "note": (
+                "Resumed without waiting. Call gdb_exec(operation='wait_stop') to wait "
+                "for the next stop, or gdb_exec(operation='interrupt') to halt it now."
+            ),
+        }
+        output = gdb.read_program_output()
+        if output:
+            out["program_output"] = truncate(output, 4000)
+        return out
+
+    async def wait_stop(
+        self, *, session: str = "default", timeout: float = 60.0
+    ) -> dict[str, Any]:
+        """Wait for the next stop of a program resumed without waiting."""
+        gdb = self.get(session)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        # A stop that already happened since the resume is returned at once.
+        stop = await gdb.wait_for_stop(0)
+        if stop is None:
+            if not gdb.running:
+                out = await self.status(session=session)
+                out["note"] = "The program is not running, so there is no stop to wait for."
+                return out
+            stop = await gdb.wait_for_stop(timeout)
         return await self._exec_result(gdb, stop)
 
     async def step(
@@ -605,10 +852,24 @@ class Debugger:
                 break
         return await self._exec_result(gdb, stop)
 
-    async def interrupt(self, *, session: str = "default") -> dict[str, Any]:
+    async def interrupt(
+        self, *, session: str = "default", timeout: float = 10.0
+    ) -> dict[str, Any]:
         gdb = self.get(session)
-        stop = await gdb.interrupt()
-        return await self._exec_result(gdb, stop)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        was_running = gdb.running
+        stop = await gdb.interrupt(timeout=timeout)
+        # This stop has now been reported: a later wait_stop must not return it again.
+        gdb.drain_stops()
+        out = await self._exec_result(gdb, stop)
+        if not was_running:
+            out["note"] = "The program was not running; nothing was interrupted."
+        elif stop is None:
+            out["note"] = (
+                "The target did not stop within the timeout. Some remote stubs ignore "
+                "interrupts while busy; retry with a longer timeout, or stop the session."
+            )
+        return out
 
     async def record(
         self,
@@ -744,8 +1005,12 @@ class Debugger:
         temporary: bool = False,
         pending: bool = True,
         ignore_count: int | None = None,
+        condition_evaluation: str | None = None,
     ) -> dict[str, Any]:
         gdb = self.get(session)
+        mode: dict[str, Any] = {}
+        if condition_evaluation is not None:
+            mode = await self._set_condition_evaluation(gdb, condition_evaluation)
         parts = ["-break-insert"]
         if temporary:
             parts.append("-t")
@@ -758,7 +1023,35 @@ class Debugger:
         parts.append(mi_quote(location, "location"))
         result = await gdb.send(" ".join(parts))
         bkpt = result.payload.get("bkpt", {})
-        return {"breakpoint": bkpt}
+        out: dict[str, Any] = {"breakpoint": bkpt}
+        out.update(mode)
+        warning = (result.log or "").strip()
+        if warning:
+            out["warning"] = truncate(warning, 2000)
+        if mode and condition and isinstance(bkpt, dict):
+            _note_evaluation(out, bkpt, condition_evaluation)
+        return out
+
+    async def _set_condition_evaluation(self, gdb: GdbSession, mode: Any) -> dict[str, Any]:
+        """`set breakpoint condition-evaluation`: who evaluates breakpoint conditions.
+
+        `target` downloads each condition to the remote stub (gdbserver and
+        others that support it), so a breakpoint whose condition is false
+        never round-trips to gdb -- much faster on a hot path or a slow link.
+        gdb falls back to host evaluation, with a warning, when the target
+        cannot do it. The setting is session-wide and also re-applies to
+        breakpoints that already exist.
+        """
+        if mode not in CONDITION_EVALUATION:
+            raise ValueError(
+                f"condition_evaluation must be one of: {', '.join(CONDITION_EVALUATION)}; got {mode!r}"[:200]
+            )
+        result = await gdb.send(f"-gdb-set breakpoint condition-evaluation {mode}")
+        out: dict[str, Any] = {"condition_evaluation": mode}
+        warning = (result.log or "").strip()
+        if warning:
+            out["condition_evaluation_warning"] = truncate(warning, 2000)
+        return out
 
     async def set_watchpoint(
         self, expression: str, *, session: str = "default", kind: str = "write"
@@ -775,7 +1068,12 @@ class Debugger:
         gdb = self.get(session)
         result = await gdb.send("-break-list")
         table = result.payload.get("BreakpointTable", {})
-        return {"breakpoints": _as_list(table.get("body"))}
+        out: dict[str, Any] = {"breakpoints": _as_list(table.get("body"))}
+        with contextlib.suppress(GdbError, asyncio.TimeoutError):
+            shown = await gdb.send("-gdb-show breakpoint condition-evaluation")
+            if shown.payload.get("value"):
+                out["condition_evaluation"] = shown.payload["value"]
+        return out
 
     async def delete_breakpoint(
         self, number: int | str, *, session: str = "default"
@@ -801,6 +1099,7 @@ class Debugger:
         session: str = "default",
         condition: str | None = None,
         ignore_count: int | None = None,
+        condition_evaluation: str | None = None,
     ) -> dict[str, Any]:
         """Change an existing breakpoint's condition or ignore count in place.
 
@@ -810,11 +1109,15 @@ class Debugger:
         `ignore_count=0` clears the ignore count the same way.
         """
         gdb = self.get(session)
-        if condition is None and ignore_count is None:
+        if condition is None and ignore_count is None and condition_evaluation is None:
             raise ValueError(
-                "Pass condition and/or ignore_count -- nothing to change otherwise."
+                "Pass condition, ignore_count and/or condition_evaluation -- "
+                "nothing to change otherwise."
             )
         number = _breakpoint_number(number)
+        mode: dict[str, Any] = {}
+        if condition_evaluation is not None:
+            mode = await self._set_condition_evaluation(gdb, condition_evaluation)
         if condition is not None:
             # Quoted, so a string literal in the condition survives MI's
             # argument parsing; an empty condition clears it instead.
@@ -829,8 +1132,11 @@ class Debugger:
         table = result.payload.get("BreakpointTable", {})
         for entry in _as_list(table.get("body")):
             if isinstance(entry, dict) and str(entry.get("number")) == str(number):
-                return {"breakpoint": entry}
-        return {"breakpoint": None, "note": f"breakpoint {number} not found after modification"}
+                out: dict[str, Any] = {"breakpoint": entry, **mode}
+                if mode and entry.get("cond"):
+                    _note_evaluation(out, entry, condition_evaluation)
+                return out
+        return {"breakpoint": None, "note": f"breakpoint {number} not found after modification", **mode}
 
     # -- inspection ---------------------------------------------------------
 
