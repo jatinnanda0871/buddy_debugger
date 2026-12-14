@@ -2,8 +2,9 @@
 /**
  * Buddy Debugger Bridge.
  *
- * Publishes the active VS Code debug session over a local HTTP server so an
- * out-of-process AI agent can inspect and drive it via DAP.  This exists
+ * Publishes this window's VS Code debug sessions -- all of them, not only the
+ * one selected in the debug toolbar -- over a local HTTP server so an
+ * out-of-process AI agent can inspect and drive them via DAP.  This exists
  * because Linux permits exactly one ptrace tracer per process: once VS Code's
  * debug adapter owns the debuggee, a second `gdb attach` cannot join it.  The
  * only way in is through the adapter that is already attached.
@@ -23,6 +24,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
+const { version: VERSION } = require('./package.json');
 
 const MAX_EVENTS = 2000;
 const MAX_OUTPUT = 256 * 1024;
@@ -97,7 +99,7 @@ const UI_RESUME_COMMANDS = {
 const UI_DISPATCH_MS = 1500;
 
 /** What this bridge does, so the Python side can tell it from older ones. */
-const FEATURES = ['resumeTracking', 'uiResume', 'breakpointIds'];
+const FEATURES = ['resumeTracking', 'uiResume', 'breakpointIds', 'multiSession'];
 
 /** @type {http.Server | null} */
 let server = null;
@@ -115,8 +117,8 @@ const events = [];
 /** @type {Array<() => void>} */
 let waiters = [];
 
-/** @type {Array<string>} */
-const programOutput = [];
+/** @type {Array<{sessionId: string, text: string}>} */
+let programOutput = [];
 let programOutputLen = 0;
 
 /** Per-session state the DAP tracker keeps up to date. */
@@ -142,6 +144,24 @@ const inflight = new Map();
 
 /** Resume requests sent through VS Code's UI, waiting to see them go out and be answered. */
 let uiWaiters = [];
+
+/**
+ * Threads VS Code itself has listed since each session's last stop. Its
+ * Continue / Step commands can be aimed at a thread that is not focused, but
+ * act on the focused one -- maybe another process -- if they do not know it.
+ * @type {Map<string, {ids: Set<number>, asked: Set<number>, ours: number}>}
+ */
+const uiThreads = new Map();
+
+/** The debuggee's name and pid per session, from the DAP `process` event. */
+const processes = new Map();
+
+/**
+ * Ids of sessions that are over. VS Code can keep one as the active session
+ * for a moment longer, and it must not get back on the list.
+ * @type {Set<string>}
+ */
+const ended = new Set();
 
 /** Stops seen per session, kept apart from `sessions` like `capabilities`. */
 const stopEpochs = new Map();
@@ -170,18 +190,20 @@ function pushEvent(type, body) {
   return event;
 }
 
-function appendProgramOutput(text) {
-  programOutput.push(text);
+function appendProgramOutput(sessionId, text) {
+  programOutput.push({ sessionId, text });
   programOutputLen += text.length;
   while (programOutputLen > MAX_OUTPUT && programOutput.length > 1) {
-    programOutputLen -= programOutput.shift().length;
+    programOutputLen -= programOutput.shift().text.length;
   }
 }
 
-function drainProgramOutput() {
-  const text = programOutput.join('');
-  programOutput.length = 0;
-  programOutputLen = 0;
+/** Take the pending output of one session, or of all of them without an id. */
+function drainProgramOutput(sessionId) {
+  const taken = programOutput.filter((o) => !sessionId || o.sessionId === sessionId);
+  programOutput = programOutput.filter((o) => sessionId && o.sessionId !== sessionId);
+  const text = taken.map((o) => o.text).join('');
+  programOutputLen -= text.length;
   return text;
 }
 
@@ -192,9 +214,16 @@ function drainProgramOutput() {
 function trackerFactory() {
   return {
     createDebugAdapterTracker(session) {
+      ended.delete(session.id); // a restart reuses the id
       return {
         onWillReceiveMessage(message) {
           if (!message || typeof message !== 'object') return;
+          if (message.type === 'request' && message.command === 'threads') {
+            const known = uiThreadsOf(session.id);
+            if (known.ours > 0) known.ours--;
+            else known.asked.add(message.seq);
+            return;
+          }
           if (message.type !== 'request' || !RESUME_REQUESTS.has(message.command)) return;
           let pending = inflight.get(session.id);
           if (!pending) {
@@ -223,17 +252,29 @@ function trackerFactory() {
             }
             return;
           }
+          if (message.type === 'response' && message.command === 'threads') {
+            const known = uiThreadsOf(session.id);
+            const listed = message.body && message.body.threads;
+            if (known.asked.delete(message.request_seq) && message.success && Array.isArray(listed)) {
+              known.ids = new Set(listed.map((t) => t && t.id));
+            }
+            return;
+          }
           if (message.type === 'response') {
             resumeAnswered(session, message);
             return;
           }
           if (message.type !== 'event') return;
           const body = message.body || {};
-          const state = sessions.get(session.id);
+          // VS Code announces a session only once its launch request is
+          // answered; a breakpoint can be hit before that.
+          const state = message.event === 'stopped' ? stateOf(session) : sessions.get(session.id);
 
           switch (message.event) {
             case 'stopped':
               stopEpochs.set(session.id, (stopEpochs.get(session.id) || 0) + 1);
+              // Stale until VS Code lists the threads again for this stop.
+              Object.assign(uiThreadsOf(session.id), { ids: new Set(), asked: new Set() });
               if (state) {
                 state.stopped = true;
                 state.lastStop = body;
@@ -264,7 +305,7 @@ function trackerFactory() {
               if (typeof body.output === 'string') {
                 const category = body.category || 'console';
                 if (category === 'stdout' || category === 'stderr') {
-                  appendProgramOutput(body.output);
+                  appendProgramOutput(session.id, body.output);
                 }
                 pushEvent('output', {
                   sessionId: session.id,
@@ -281,6 +322,10 @@ function trackerFactory() {
             case 'terminated':
               if (state) state.stopped = false;
               pushEvent('terminated', { sessionId: session.id });
+              break;
+
+            case 'process':
+              processes.set(session.id, { name: body.name, pid: body.systemProcessId });
               break;
 
             case 'thread':
@@ -360,6 +405,25 @@ function resumeAnswered(session, message) {
 // session helpers
 // ---------------------------------------------------------------------------
 
+function uiThreadsOf(sessionId) {
+  let known = uiThreads.get(sessionId);
+  if (!known) {
+    known = { ids: new Set(), asked: new Set(), ours: 0 };
+    uiThreads.set(sessionId, known);
+  }
+  return known;
+}
+
+/** The state kept for a session, created if its start was never seen. */
+function stateOf(session) {
+  let state = sessions.get(session.id);
+  if (!state) {
+    state = { session, stopped: false, lastStop: null, threadId: null };
+    if (!ended.has(session.id)) sessions.set(session.id, state);
+  }
+  return state;
+}
+
 function resolveSession(sessionId) {
   if (sessionId) {
     const state = sessions.get(sessionId);
@@ -373,19 +437,21 @@ function resolveSession(sessionId) {
         'launch.json configuration name.'
     );
   }
-  let state = sessions.get(active.id);
-  if (!state) {
-    state = { session: active, stopped: false, lastStop: null, threadId: null };
-    sessions.set(active.id, state);
-  }
-  return state;
+  return stateOf(active);
 }
 
 function describeSession(state) {
+  const config = state.session.configuration || {};
+  const proc = processes.get(state.session.id) || {};
+  const attached = Number(config.processId);
   return {
     id: state.session.id,
     name: state.session.name,
     type: state.session.type,
+    // What tells two sessions of the same configuration apart.
+    program: typeof config.program === 'string' ? config.program : proc.name || null,
+    pid: proc.pid || (Number.isInteger(attached) && attached > 0 ? attached : null),
+    parentId: state.session.parentSession ? state.session.parentSession.id : null,
     workspaceFolder: state.session.workspaceFolder
       ? state.session.workspaceFolder.uri.fsPath
       : null,
@@ -402,11 +468,13 @@ function describeSession(state) {
 
 async function routeStatus() {
   const active = vscode.debug.activeDebugSession;
+  if (active) stateOf(active);
   const all = [];
   for (const state of sessions.values()) all.push(describeSession(state));
   return {
     ok: true,
     lastSeq: seq,
+    version: VERSION,
     features: FEATURES,
     activeSessionId: active ? active.id : null,
     sessions: all,
@@ -454,7 +522,10 @@ async function routeRequest(body) {
   if (UI_RESUME_COMMANDS[command]) {
     const viaUi = await resumeThroughUi(state, command, args, timeoutMs);
     if (viaUi) return viaUi;
+    log(`'${command}' sent directly; VS Code's UI may keep showing '${state.session.name}' paused`);
   }
+
+  if (command === 'threads') uiThreadsOf(state.session.id).ours++;
 
   // A wedged adapter never settles customRequest; without the race this HTTP
   // request -- and the agent waiting on it -- would hang with it.
@@ -486,30 +557,43 @@ function withTimeout(promise, timeoutMs, command) {
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
+/** Whether VS Code's plain Continue / Step commands would act on this thread. */
+function uiFocusIsOn(sessionId, threadId) {
+  const active = vscode.debug.activeDebugSession;
+  if (!active || active.id !== sessionId) return false;
+  const focused = vscode.debug.activeStackItem;
+  if (!focused) return true;
+  if (focused.session && focused.session.id !== sessionId) return false;
+  return (
+    typeof focused.threadId !== 'number' ||
+    typeof threadId !== 'number' ||
+    focused.threadId === threadId
+  );
+}
+
 /**
  * Send a resume request the way VS Code's own Continue / Step buttons do, so
- * VS Code's UI shows the program running. Returns null when that route does
- * not apply -- another session or thread has the UI's focus, or VS Code did
- * not act -- and the caller falls back to customRequest.
+ * VS Code's UI shows the program running. A session or thread without the
+ * UI's focus is named explicitly. Returns null when that route does not apply
+ * -- VS Code does not know the thread yet, or did not act -- and the caller
+ * falls back to customRequest.
  */
 async function resumeThroughUi(state, command, args, timeoutMs) {
   const uiCommand = UI_RESUME_COMMANDS[command];
   if (!uiCommand || !vscode.commands || typeof vscode.commands.executeCommand !== 'function') {
     return null;
   }
-  // VS Code's buttons act on the focused, stopped thread of the focused session.
   if (!state.stopped) return null;
-  const active = vscode.debug.activeDebugSession;
-  if (!active || active.id !== state.session.id) return null;
-  const focused = vscode.debug.activeStackItem;
-  if (focused && focused.session && focused.session.id !== state.session.id) return null;
-  if (
-    focused &&
-    typeof focused.threadId === 'number' &&
-    typeof args.threadId === 'number' &&
-    focused.threadId !== args.threadId
-  ) {
-    return null;
+  const id = state.session.id;
+  const uiArgs = [];
+  if (!uiFocusIsOn(id, args.threadId)) {
+    // VS Code lists the threads right after a stop; a quick caller gets here first.
+    for (let waited = 0; !uiThreadsOf(id).ids.has(args.threadId); waited += 50) {
+      if (waited >= UI_DISPATCH_MS) return null;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // What the Call Stack view's own buttons pass. The first argument is unused.
+    uiArgs.push(undefined, { sessionId: id, threadId: `thread:${id}:${args.threadId}` });
   }
 
   const waiter = { sessionId: state.session.id, command, seq: null };
@@ -529,7 +613,7 @@ async function resumeThroughUi(state, command, args, timeoutMs) {
     // Not awaited: the command settles only once the adapter answers, and a
     // wedged adapter never does -- the timeout below bounds that wait instead.
     Promise.resolve()
-      .then(() => vscode.commands.executeCommand(uiCommand))
+      .then(() => vscode.commands.executeCommand(uiCommand, ...uiArgs))
       .catch((err) => {
         log(`${uiCommand} failed: ${err}`);
         if (waiter.seq === null) waiter.failed();
@@ -577,8 +661,8 @@ async function routeEvents(query) {
   return { ok: true, events: matching, lastSeq: seq };
 }
 
-async function routeOutput() {
-  return { ok: true, output: drainProgramOutput() };
+async function routeOutput(query) {
+  return { ok: true, output: drainProgramOutput(query.get('sessionId')) };
 }
 
 async function routeConfigs() {
@@ -866,7 +950,7 @@ async function dispatch(req, url, body) {
     case '/events':
       return routeEvents(url.searchParams);
     case '/output':
-      return routeOutput();
+      return routeOutput(url.searchParams);
     case '/configs':
       return routeConfigs();
     case '/launch':
@@ -1052,12 +1136,8 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.debug.onDidStartDebugSession((session) => {
-      sessions.set(session.id, {
-        session,
-        stopped: false,
-        lastStop: null,
-        threadId: null,
-      });
+      ended.delete(session.id);
+      stateOf(session);
       pushEvent('sessionStarted', {
         sessionId: session.id,
         name: session.name,
@@ -1068,10 +1148,13 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.debug.onDidTerminateDebugSession((session) => {
+      ended.add(session.id);
       sessions.delete(session.id);
       capabilities.delete(session.id);
       inflight.delete(session.id);
       stopEpochs.delete(session.id);
+      uiThreads.delete(session.id);
+      processes.delete(session.id);
       pushEvent('sessionTerminated', { sessionId: session.id, name: session.name });
     })
   );
@@ -1080,7 +1163,7 @@ function activate(context) {
     vscode.commands.registerCommand('buddyDebuggerBridge.showStatus', () => {
       const where = server ? `${transport}:${address}` : 'not running';
       vscode.window.showInformationMessage(
-        `Buddy Debugger Bridge: ${where} | sessions: ${sessions.size}`
+        `Buddy Debugger Bridge ${VERSION}: ${where} | sessions: ${sessions.size}`
       );
       if (output) output.show();
     })

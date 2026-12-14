@@ -15,12 +15,16 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import functools
 import glob
 import json
 import os
 import re
 import time
-from typing import Any
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 from .guard import bounded_float, bounded_int, check_console_command, single_line
 from .tools import (
@@ -140,6 +144,17 @@ _UNSUPPORTED_MARKERS = (
     "unknown request",
     "unknown command",
 )
+
+#: Raw gdb commands (and gdb's abbreviations) that vsc_exec does instead.
+_RAW_RESUMES = {
+    **dict.fromkeys(("continue", "c", "cont", "fg"), "continue"),
+    **dict.fromkeys(("next", "n"), "next"),
+    **dict.fromkeys(("step", "s"), "step"),
+    **dict.fromkeys(("finish", "fin"), "finish"),
+}
+
+#: The newest thing the extension advertises; without it, it is out of date.
+_CURRENT_FEATURE = "multiSession"
 
 #: Largest HTTP answer the client will buffer from the bridge.
 MAX_RESPONSE = 64 * 1024 * 1024
@@ -292,18 +307,94 @@ def _started_at(info: dict[str, Any]) -> float:
     return float(value)
 
 
-def _active_from(raw: dict[str, Any]) -> dict[str, Any] | None:
-    """The active session's entry in a /status answer, if any."""
-    active_id = raw.get("activeSessionId")
+def _sessions_from(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every session in a /status answer."""
     sessions = raw.get("sessions")
-    return next(
-        (
-            s
-            for s in (sessions if isinstance(sessions, list) else [])
-            if isinstance(s, dict) and s.get("id") == active_id
-        ),
-        None,
+    return [s for s in (sessions if isinstance(sessions, list) else []) if isinstance(s, dict)]
+
+
+def _by_id(sessions: list[dict[str, Any]], session_id: Any) -> dict[str, Any] | None:
+    return next((s for s in sessions if s.get("id") == session_id), None)
+
+
+def _find_session(sessions: list[dict[str, Any]], wanted: str) -> dict[str, Any]:
+    """The one session `wanted` names: by id, then pid, then name."""
+    text = wanted.strip()
+    lowered = text.lower()
+    for matches in (
+        [s for s in sessions if s.get("id") == text],
+        [s for s in sessions if s.get("pid") is not None and str(s["pid"]) == text],
+        [s for s in sessions if s.get("name") == text],
+        [s for s in sessions if lowered in str(s.get("name") or "").lower()],
+    ):
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise BridgeError(
+                f"{wanted!r} matches {len(matches)} debug sessions; pass an id: "
+                + _list_sessions(matches)
+            )
+    raise BridgeError(
+        f"no debug session matches {wanted!r}. Running: "
+        + (_list_sessions(sessions) or "none")
     )
+
+
+def _list_sessions(sessions: list[dict[str, Any]]) -> str:
+    return "; ".join(
+        f"{s.get('name')} (id {s.get('id')}"
+        + (f", pid {s['pid']}" if s.get("pid") is not None else "")
+        + (", stopped)" if s.get("stopped") else ", running)")
+        for s in sessions
+    )
+
+
+def _brief(session: dict[str, Any]) -> dict[str, Any]:
+    return {"id": session.get("id"), "name": session.get("name")}
+
+
+@dataclass
+class _Call:
+    """What one tool call has settled on, shared by everything it does.
+
+    VS Code moves its selection to whichever process stopped last, so a call
+    that looked the selection up again at each step could start on one process
+    and finish on another.
+    """
+
+    #: The session this call works on, once looked up.
+    session_id: str | None = None
+    #: That session's {id, name} if others are live too, to label the result.
+    label: dict[str, Any] | None = None
+    #: Other sessions seen stopping while this call waited, by id.
+    others: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+_CALL: ContextVar[_Call | None] = ContextVar("buddy_debugger_vsc_call", default=None)
+
+
+def _one_session(
+    method: Callable[..., Awaitable[dict[str, Any]]],
+) -> Callable[..., Awaitable[dict[str, Any]]]:
+    """Keep a tool call on one debug session, and say which if several are live."""
+
+    @functools.wraps(method)
+    async def wrapper(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        if _CALL.get() is not None:  # called by another tool method
+            return await method(*args, **kwargs)
+        call = _Call()
+        token = _CALL.set(call)
+        try:
+            result = await method(*args, **kwargs)
+        finally:
+            _CALL.reset(token)
+        if call.label is not None:
+            result.setdefault("session", call.label)
+        if call.others:
+            result["other_sessions_stopped"] = list(call.others.values())
+        return result
+
+    return wrapper
 
 
 def _seq_of(value: Any, default: int = 0) -> int:
@@ -450,7 +541,11 @@ class BridgeClient:
 
 
 class VSCodeDebugger:
-    """Tool surface over a live VS Code debug session."""
+    """Tool surface over the debug sessions of a VS Code window.
+
+    Calls act on one session at a time: the one picked with select() (or
+    started alongside others by launch()), else whichever VS Code has selected.
+    """
 
     def __init__(
         self, workspace: str | None = None, *, hex_output: bool = True
@@ -463,6 +558,8 @@ class VSCodeDebugger:
         self.hex_output = hex_output
         self._hex_configured: set[str] = set()
         self._client: BridgeClient | None = None
+        #: The session select() picked; None follows VS Code's own selection.
+        self._bound: dict[str, Any] | None = None
         # Locals snapshot from the previous stop, keyed by (session id, frame
         # name) so a scope change or a different session starts fresh. The
         # DAP-side twin of the gdb_* backend's locals diffing.
@@ -477,6 +574,8 @@ class VSCodeDebugger:
     async def _dap(self, command: str, args: dict[str, Any] | None = None, **kw) -> Any:
         if command in OPTIONAL_REQUESTS:
             await self._require_capability(command)
+        if "session_id" not in kw:
+            kw["session_id"] = await self._target_id()
         try:
             return await self.client().dap(command, args, **kw)
         except BridgeError as exc:
@@ -528,18 +627,109 @@ class VSCodeDebugger:
 
     # -- session ------------------------------------------------------------
 
+    def _target(self, raw: dict[str, Any]) -> dict[str, Any] | None:
+        """The session this call acts on, out of a /status answer."""
+        sessions = _sessions_from(raw)
+        call = _CALL.get()
+        if call is not None and call.session_id is not None:
+            return _by_id(sessions, call.session_id)
+        if self._bound is not None:
+            target = _by_id(sessions, self._bound["id"])
+            if target is None:
+                ended, self._bound = self._bound, None
+                if sessions:
+                    # Say so instead of quietly moving on to another process.
+                    raise BridgeError(
+                        f"the selected debug session {ended['name']!r} has ended. "
+                        f"Still live: {_list_sessions(sessions)}. Pick one with "
+                        "vsc_session(operation='select', session=...); without "
+                        "that, calls now follow VS Code's own selection."
+                    )
+        else:
+            target = _by_id(sessions, raw.get("activeSessionId"))
+            if target is None and len(sessions) == 1:
+                target = sessions[0]
+        if target is not None and call is not None:
+            self._settle(target, several=len(sessions) > 1)
+        return target
+
+    @staticmethod
+    def _settle(session: dict[str, Any], *, several: bool) -> None:
+        """Fix the current tool call to `session`."""
+        call = _CALL.get()
+        if call is not None:
+            call.session_id = session.get("id")
+            call.label = _brief(session) if several else None
+
+    async def _target_id(self) -> str | None:
+        call = _CALL.get()
+        if call is not None and call.session_id is not None:
+            return call.session_id
+        return (await self._active_session() or {}).get("id")
+
+    @_one_session
+    async def select(self, session: str | None = None) -> dict[str, Any]:
+        """Point later calls at one debug session, or back at VS Code's selection."""
+        if session is not None and (not isinstance(session, str) or not session.strip()):
+            raise ValueError("session must be a session id, pid or name")
+        if session is None:
+            self._bound = None
+        else:
+            raw = await self.client(refresh=True).status()
+            self._bound = _brief(_find_session(_sessions_from(raw), session))
+        return await self.status()
+
+    def _session_list(self, raw: dict[str, Any]) -> list[dict[str, Any]]:
+        out = []
+        for s in _sessions_from(raw):
+            entry: dict[str, Any] = {
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "type": s.get("type"),
+                "state": "stopped" if s.get("stopped") else "running",
+            }
+            if s.get("stopped"):
+                entry["reason"] = (s.get("lastStop") or {}).get("reason")
+            for key in ("program", "pid", "parentId"):
+                if s.get(key) is not None:
+                    entry[key] = s[key]
+            if s.get("id") == raw.get("activeSessionId"):
+                entry["selected_in_vscode"] = True
+            if self._bound is not None and s.get("id") == self._bound["id"]:
+                entry["selected_by_agent"] = True
+            out.append(entry)
+        return out
+
+    @_one_session
     async def status(self, *, with_frame: bool = True) -> dict[str, Any]:
         raw = await self.client(refresh=True).status()
-        active_id = raw.get("activeSessionId")
-        active = next(
-            (s for s in raw.get("sessions", []) if s.get("id") == active_id), None
-        )
+        note = None
+        try:
+            active = self._target(raw)
+        except BridgeError as exc:  # the selected session ended; show what is left
+            note = str(exc)
+            active = self._target(raw)
         out: dict[str, Any] = {
             "bridge": "connected",
+            "extension_version": raw.get("version", "older than 0.2.0"),
             "workspace_folders": raw.get("workspaceFolders", []),
             "last_seq": raw.get("lastSeq"),
-            "session_count": len(raw.get("sessions", [])),
+            "session_count": len(_sessions_from(raw)),
         }
+        if _CURRENT_FEATURE not in (raw.get("features") or ()):
+            out["warning"] = (
+                "The VS Code extension in this window is older than this server, so "
+                "known bugs (such as VS Code showing a running program as paused) may "
+                "remain. Re-run the installer, then reload the VS Code window."
+            )
+        if note:
+            out["note"] = note
+        if out["session_count"] > 1:
+            out["sessions"] = self._session_list(raw)
+        if active is None and out["session_count"]:
+            out["state"] = "no debug session selected"
+            out["hint"] = "Pick one with vsc_session(operation='select', session=<id>)."
+            return out
         if active is None:
             out["state"] = "no active debug session"
             out["hint"] = (
@@ -576,6 +766,7 @@ class VSCodeDebugger:
     async def configs(self) -> dict[str, Any]:
         return await self.client(refresh=True).call("GET", "/configs")
 
+    @_one_session
     async def launch(
         self,
         name: str | None = None,
@@ -595,7 +786,9 @@ class VSCodeDebugger:
         if folder is not None and not isinstance(folder, str):
             raise ValueError(f"folder must be a string, got {type(folder).__name__}")
         client = self.client(refresh=True)
-        before = _seq_of((await client.status()).get("lastSeq", 0))
+        raw = await client.status()
+        before = _seq_of(raw.get("lastSeq", 0))
+        running = {s.get("id") for s in _sessions_from(raw)}
         body: dict[str, Any] = {}
         if name:
             body["name"] = name
@@ -612,20 +805,45 @@ class VSCodeDebugger:
             "started": True,
             "session": result.get("session"),
         }
+        started = result.get("session")
+        started = started if isinstance(started, dict) and started.get("id") else None
+        # VS Code does not reliably select a new session while another one is
+        # stopped, so with others around the new one is selected here.
+        several = bool(running) or self._bound is not None
+        if started is not None:
+            self._settle(started, several=False)
+            if several:
+                self._bound = _brief(started)
         if not wait_for_stop:
             return out
-        event, _seq = await self._await_stop(before, timeout)
+        # Any session this launch started: a compound configuration has several.
+        event, _seq = await self._await_stop(before, timeout, ignore=running)
+        stopped_id = (event or {}).get("sessionId")
+        if stopped_id and started is not None and stopped_id != started["id"]:
+            sibling = _by_id(_sessions_from(await client.status()), stopped_id)
+            if sibling is not None:
+                out["session"] = sibling
+                self._settle(sibling, several=False)
+                self._bound = _brief(sibling)
         if event is not None and event.get("type") == "stopped":
             with contextlib.suppress(BridgeError):
                 await self._ensure_hex_output()
         out["stop"] = await self._describe_event(event)
         return out
 
+    @_one_session
     async def terminate(self) -> dict[str, Any]:
-        return await self.client().call("POST", "/stop", {})
+        raw = await self.client().status()
+        target = self._target(raw)
+        body = {} if target is None else {"sessionId": target["id"]}
+        result = await self.client().call("POST", "/stop", body)
+        if target is not None and self._bound is not None and self._bound["id"] == target["id"]:
+            self._bound = None
+        return result
 
     # -- execution ----------------------------------------------------------
 
+    @_one_session
     async def resume(
         self,
         kind: str = "continue",
@@ -644,14 +862,10 @@ class VSCodeDebugger:
         client = self.client()
         raw = await client.status()
         before = _seq_of(raw.get("lastSeq", 0))
+        active = self._target(raw)
         command = RESUME_COMMANDS[kind]
         if command == "pause":
-            active = _active_from(raw)
-            # Only a bridge that tracks resumes keeps `stopped` accurate; an
-            # older one leaves it true after any continue it did not see.
-            features = raw.get("features")
-            tracks_resumes = isinstance(features, list) and "resumeTracking" in features
-            if tracks_resumes and active is not None and active.get("stopped"):
+            if self._known_stopped(raw, active):
                 # DAP pause on a halted program does nothing, and waiting for
                 # a `stopped` event that never comes would sit out the timeout.
                 out = await self.status()
@@ -668,24 +882,54 @@ class VSCodeDebugger:
                     "to wait for the next stop, or vsc_exec(operation='pause') to halt it."
                 ),
             }
-        event, _seq = await self._await_stop(before, timeout)
+        event, _seq = await self._await_stop(before, timeout, only=(active or {}).get("id"))
         return await self._describe_event(event, running_hint=True)
 
+    @staticmethod
+    def _known_stopped(raw: dict[str, Any], session: dict[str, Any] | None) -> bool:
+        """Whether the bridge is sure `session` is halted.
+
+        Only a bridge that tracks resumes keeps `stopped` accurate; an older
+        one leaves it true after any continue it did not see.
+        """
+        features = raw.get("features")
+        tracks_resumes = isinstance(features, list) and "resumeTracking" in features
+        return tracks_resumes and session is not None and bool(session.get("stopped"))
+
+    @_one_session
     async def wait_stop(self, *, timeout: float = 60.0) -> dict[str, Any]:
         timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
         client = self.client()
-        before = _seq_of((await client.status()).get("lastSeq", 0))
-        event, _seq = await self._await_stop(before, timeout)
+        raw = await client.status()
+        before = _seq_of(raw.get("lastSeq", 0))
+        target = self._target(raw)
+        if self._known_stopped(raw, target):
+            # It stopped earlier, e.g. while the agent was on another process;
+            # no further stop can come until it is resumed.
+            out = await self.status()
+            out["note"] = "The program was already stopped."
+            return out
+        event, _seq = await self._await_stop(before, timeout, only=(target or {}).get("id"))
         return await self._describe_event(event, running_hint=True)
 
     async def _await_stop(
-        self, since: int, timeout: float
+        self,
+        since: int,
+        timeout: float,
+        *,
+        only: str | None = None,
+        ignore: set[Any] | frozenset[Any] = frozenset(),
     ) -> tuple[dict[str, Any] | None, int]:
         """Poll the event stream until the program actually stops.
 
         DAP `continue` returns immediately; the `stopped` event arrives later.
         Returning on the request's own response would hand back a stale view.
+
+        Events of sessions other than `only`, or in `ignore`, do not end the
+        wait; those sessions' stops are noted on the call instead.
         """
+        call = _CALL.get()
+        others = call.others if call is not None else {}
         deadline = time.monotonic() + timeout
         cursor = since
         while True:
@@ -698,6 +942,17 @@ class VSCodeDebugger:
                 if not isinstance(event, dict):
                     continue
                 cursor = max(cursor, _seq_of(event.get("seq"), cursor))
+                origin = event.get("sessionId")
+                if origin is not None and ((only and origin != only) or origin in ignore):
+                    if event.get("type") == "stopped":
+                        others[origin] = {
+                            "id": origin,
+                            "name": event.get("sessionName"),
+                            "reason": event.get("reason"),
+                        }
+                    elif event.get("type") in ("continued", *STOP_EVENTS):
+                        others.pop(origin, None)
+                    continue
                 if event.get("type") in STOP_EVENTS:
                     return event, cursor
             cursor = max(cursor, _seq_of(batch.get("lastSeq"), cursor))
@@ -807,11 +1062,7 @@ class VSCodeDebugger:
     # -- inspection ---------------------------------------------------------
 
     async def _current_thread_id(self) -> int:
-        raw = await self.client().status()
-        active_id = raw.get("activeSessionId")
-        active = next(
-            (s for s in raw.get("sessions", []) if s.get("id") == active_id), None
-        )
+        active = await self._active_session()
         if active:
             last_stop = active.get("lastStop") or {}
             for value in (last_stop.get("threadId"), active.get("threadId")):
@@ -849,10 +1100,12 @@ class VSCodeDebugger:
             out["source"] = ctx
         return out
 
+    @_one_session
     async def threads(self) -> dict[str, Any]:
         result = await self._dap("threads")
         return {"threads": (result or {}).get("threads", [])}
 
+    @_one_session
     async def backtrace(
         self, *, thread_id: int | None = None, limit: int = 30
     ) -> dict[str, Any]:
@@ -883,6 +1136,7 @@ class VSCodeDebugger:
             "total_frames": (result or {}).get("totalFrames", len(frames)),
         }
 
+    @_one_session
     async def frame(
         self, frame_id: int, *, expand_depth: int = 1, max_children: int = 60
     ) -> dict[str, Any]:
@@ -935,6 +1189,7 @@ class VSCodeDebugger:
             out.append(entry)
         return out
 
+    @_one_session
     async def evaluate(
         self,
         expression: str,
@@ -976,11 +1231,8 @@ class VSCodeDebugger:
         return out
 
     async def _active_session(self) -> dict[str, Any] | None:
-        raw = await self.client().status()
-        active_id = raw.get("activeSessionId")
-        return next(
-            (s for s in raw.get("sessions", []) if s.get("id") == active_id), None
-        )
+        """The session this call acts on; see _target()."""
+        return self._target(await self.client().status())
 
     async def _require_gdb_backend(self, tool: str) -> None:
         """Fail clearly when the adapter has no GDB underneath.
@@ -1029,6 +1281,7 @@ class VSCodeDebugger:
                 "set output-radix 16", tool_name="vsc_inspect(operation='eval')"
             )
 
+    @_one_session
     async def exec_gdb(
         self, command: str, *, tool_name: str = "vsc_inspect(operation='raw')"
     ) -> dict[str, Any]:
@@ -1039,6 +1292,12 @@ class VSCodeDebugger:
         # and unlike gdb_inspect(operation='raw') there is no MI channel to
         # send that `end` on.
         check_console_command(command)
+        instead = _RAW_RESUMES.get(command.strip())
+        if instead:
+            raise ValueError(
+                f"use vsc_exec(operation={instead!r}) instead of raw {command.strip()!r}: "
+                "resumed behind VS Code's back, its UI would keep showing the program paused."
+            )
         await self._require_gdb_backend(tool_name)
         frame_id = await self._top_frame_id()
         args: dict[str, Any] = {
@@ -1074,8 +1333,17 @@ class VSCodeDebugger:
     async def list_breakpoints(self) -> dict[str, Any]:
         return await self.client().call("GET", "/breakpoints")
 
+    @_one_session
     async def program_output(self) -> dict[str, Any]:
-        result = await self.client().call("GET", "/output")
+        call = _CALL.get()
+        session_id = call.session_id if call is not None else None
+        if session_id is None and self._bound is not None:
+            # Not looked up first: output outlives the session that wrote it.
+            session_id = self._bound["id"]
+        if session_id is None:
+            session_id = await self._target_id()
+        path = "/output" + (f"?sessionId={quote(session_id, safe='')}" if session_id else "")
+        result = await self.client().call("GET", path)
         text = truncate(result.get("output", ""), 8000)
         out: dict[str, Any] = {"output": text}
         if not text:
@@ -1089,6 +1357,7 @@ class VSCodeDebugger:
             )
         return out
 
+    @_one_session
     async def disassemble(
         self, memory_reference: str, *, count: int = 20, offset: int = 0
     ) -> dict[str, Any]:
@@ -1136,6 +1405,7 @@ class VSCodeDebugger:
             f"{value!r}). Pass a hex address, or an expression like '&buf'."
         )
 
+    @_one_session
     async def read_memory(
         self,
         memory_reference: str,
@@ -1192,6 +1462,7 @@ class VSCodeDebugger:
             "dump": truncate(render_rows(rows), 8000),
         }
 
+    @_one_session
     async def write_memory(
         self, memory_reference: str, data: str, *, allow_writes: bool = False
     ) -> dict[str, Any]:
@@ -1217,6 +1488,7 @@ class VSCodeDebugger:
             "bytes_written": len(raw) if written is None else written,
         }
 
+    @_one_session
     async def set_variable(
         self,
         expression: str,
@@ -1262,6 +1534,7 @@ class VSCodeDebugger:
             "GDB console, so set_var cannot assign here."
         )
 
+    @_one_session
     async def list_globals(
         self, *, pattern: str | None = None, include_values: bool = False
     ) -> dict[str, Any]:

@@ -9,6 +9,7 @@ after installing -- works.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -77,3 +78,16 @@ def test_server_self_check_lists_the_tools():
                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
     assert done.returncode == 0, done.stderr
     assert ": ok (" in done.stdout and "mcp " in done.stdout and "pydantic " in done.stdout, done.stdout
+
+
+def test_every_version_number_agrees():
+    """The server, package, extension and manual-install path ship together."""
+    import buddy_debugger
+
+    root = Path(__file__).resolve().parent.parent
+    version = buddy_debugger.__version__
+    extension = json.loads((root / "vscode-extension" / "package.json").read_text("utf-8"))
+    assert extension["version"] == version
+    assert f'\nversion = "{version}"\n' in (root / "pyproject.toml").read_text("utf-8")
+    assert f"buddy-debugger-bridge-{version}" in (root / "README.md").read_text("utf-8")
+    assert f"## {version}\n" in (root / "vscode-extension" / "CHANGELOG.md").read_text("utf-8")

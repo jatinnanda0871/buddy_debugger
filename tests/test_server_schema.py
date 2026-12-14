@@ -141,9 +141,10 @@ def test_gdb_tools_take_a_session(tool):
 
 
 @pytest.mark.parametrize("tool", VSCODE_TOOLS, ids=lambda t: t.name)
-def test_vsc_tools_do_not_take_a_session(tool):
-    """There is only one VS Code session; a `session` field would be misleading."""
-    assert "session" not in tool.inputSchema["properties"]
+def test_only_vsc_session_takes_a_session(tool):
+    """vsc_session(operation='select') picks the process for every vsc_* call; a
+    `session` field on the others would suggest they take one per call."""
+    assert ("session" in tool.inputSchema["properties"]) == (tool.name == "vsc_session")
 
 
 @pytest.mark.parametrize("tool", ALL_TOOLS, ids=lambda t: t.name)

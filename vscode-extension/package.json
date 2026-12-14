@@ -2,7 +2,7 @@
   "name": "buddy-debugger-bridge",
   "displayName": "Buddy Debugger Bridge",
   "description": "Exposes the active VS Code debug session to a local AI agent over DAP, so it can inspect and drive the session you're already debugging in.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "tisec",
   "icon": "icon.png",
   "license": "MIT",

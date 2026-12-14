@@ -144,3 +144,31 @@ async def test_client_disconnecting_mid_call_surfaces_a_dirty_shutdown(monkeypat
             "a broken write mid-call is a real failure -- main() must log it, "
             "not treat it as a clean Ctrl-C shutdown"
         )
+
+
+async def test_closing_a_gdb_we_may_not_signal():
+    """gdb under sudo belongs to root: kill() is refused, EOF on stdin is not."""
+    from buddy_debugger.session import GdbSession
+
+    class Stdin:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class RootProc:
+        returncode = None
+        stdin = Stdin()
+
+        def terminate(self):
+            raise PermissionError(1, "Operation not permitted")
+
+        kill = terminate
+
+        async def wait(self):
+            return 0
+
+    session = GdbSession()
+    session.proc = proc = RootProc()
+    await session._teardown_process()
+    assert proc.stdin.closed and session.proc is None

@@ -36,6 +36,7 @@ from mcp.types import TextContent, Tool
 from .guard import reject_non_finite
 from .session import GdbError, GdbStartupError
 from .tools import Debugger
+from . import __version__
 from .vscode_bridge import BridgeError, VSCodeDebugger
 
 # -- configuration (environment variables this server reads) ------------------
@@ -859,9 +860,25 @@ VSC_SESSION_OPS: dict[str, dict[str, Any]] = {
         "description": (
             "PREFERRED FIRST CALL when the user is debugging in VS Code. Reports "
             "whether a debug session is active, whether it is stopped, and the "
-            "current frame with surrounding source."
+            "current frame with surrounding source. If several processes are "
+            "being debugged, `sessions` lists them all."
         ),
         "properties": {},
+        "required": [],
+    },
+    "select": {
+        "description": (
+            "Choose which process every vsc_* call acts on when several are being "
+            "debugged, without changing VS Code's own selection. Omit `session` to "
+            "go back to following VS Code's selection. Frame ids and addresses "
+            "belong to one process: fetch new ones after switching."
+        ),
+        "properties": {
+            "session": {
+                "type": "string",
+                "description": "An id, pid or name from operation=status's `sessions`.",
+            },
+        },
         "required": [],
     },
     "configs": {
@@ -888,7 +905,7 @@ VSC_SESSION_OPS: dict[str, dict[str, Any]] = {
         "required": ["name"],
     },
     "terminate": {
-        "description": "Stop the active VS Code debug session.",
+        "description": "Stop the debug session in use; any others keep running.",
         "properties": {},
         "required": [],
     },
@@ -901,6 +918,8 @@ async def _dispatch_vsc_session(
     match operation:
         case "status":
             return await vsc.status()
+        case "select":
+            return await vsc.select(**args)
         case "configs":
             return await vsc.configs()
         case "launch":
@@ -937,7 +956,7 @@ VSC_EXEC_OPS: dict[str, dict[str, Any]] = {
         for op in _VSC_RESUME_OPS
     },
     "wait_stop": {
-        "description": "Block until the program hits a breakpoint, crashes, or exits. Use after launching a program that runs for a while.",
+        "description": "Block until the program hits a breakpoint, crashes, or exits; returns at once if it is already stopped. Use after launching a program that runs for a while.",
         "properties": {"timeout": {"type": "number", "default": 60}},
         "required": [],
     },
@@ -1169,7 +1188,7 @@ async def _dispatch_vsc_breakpoint(
 VSCODE_TOOLS: list[Tool] = [
     _dispatch_tool(
         "vsc_session",
-        "Manage the VS Code debug session VS Code already owns: check status, list launch.json configs, launch one (same as pressing F5), or terminate.",
+        "Manage the debug sessions VS Code already owns: check status, select one of several processes, list launch.json configs, launch one (same as pressing F5), or terminate.",
         VSC_SESSION_OPS,
         with_session=False,
     ),
@@ -1248,7 +1267,7 @@ def build_server(
     exposed = select_tools(os.environ.get(ENV_TOOLS, "all"))
     exposed_by_name = {tool.name: tool for tool in exposed}
     exposed_names = set(exposed_by_name)
-    server: Server = Server("buddy-debugger")
+    server: Server = Server("buddy-debugger", version=__version__)
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -1488,7 +1507,6 @@ def self_check() -> int:
 
     from mcp import types
 
-    from . import __version__
 
     async def tool_list() -> list[Tool]:
         server = build_server(Debugger(gdb_path=os.environ.get(ENV_GDB_PATH, "gdb")))

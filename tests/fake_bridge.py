@@ -67,6 +67,8 @@ class FakeBridge:
         self.workspace_folders: list[dict[str, str]] = []
         self.dap_responses: dict[str, Any] = {}
         self.program_output = ""
+        #: Output by session id, for tests with several sessions.
+        self.session_output: dict[str, str] = {}
         self.breakpoints: list[dict[str, Any]] = []
         self.configs: list[dict[str, Any]] = []
         self.launch_should_fail = False
@@ -75,10 +77,14 @@ class FakeBridge:
         self.extra_events: list[Any] = []
         #: What /status advertises, as the extension's FEATURES; set to None
         #: to play a bridge from before these existed.
-        self.features: list[str] | None = ["resumeTracking", "uiResume", "breakpointIds"]
+        self.features: list[str] | None = [
+            "resumeTracking", "uiResume", "breakpointIds", "multiSession",
+        ]
 
         #: every DAP command the client sent, for assertions
         self.dap_calls: list[tuple[str, dict[str, Any]]] = []
+        #: the session each of those went to
+        self.dap_sessions: list[str] = []
         self.requests: list[str] = []
 
     # -- lifecycle ----------------------------------------------------------
@@ -231,6 +237,7 @@ class FakeBridge:
             }
             if self.features is not None:
                 status["features"] = self.features
+                status["version"] = "0.2.0"
             return status
 
         if path == "/request":
@@ -256,6 +263,7 @@ class FakeBridge:
                     f"'{command}' request (it did not advertise {flag}), so it was not sent."
                 )
             self.dap_calls.append((command, args))
+            self.dap_sessions.append(session["id"])
             if command not in self.dap_responses:
                 raise RuntimeError(f"unscripted DAP command: {command}")
             response = self.dap_responses[command]
@@ -287,6 +295,9 @@ class FakeBridge:
 
         if path == "/output":
             out, self.program_output = self.program_output, ""
+            wanted = query.get("sessionId")
+            for key in [k for k in self.session_output if wanted in (None, k)]:
+                out += self.session_output.pop(key)
             return {"ok": True, "output": out}
 
         if path == "/configs":
@@ -304,13 +315,17 @@ class FakeBridge:
         if path == "/launch":
             if self.launch_should_fail:
                 raise RuntimeError("VS Code refused to start the configuration")
-            session = self.add_session(name=body.get("name", "Debug"))
+            taken = {s["id"] for s in self.sessions}
+            fresh = next(f"s{n}" for n in range(1, 1000) if f"s{n}" not in taken)
+            session = self.add_session(id=fresh, name=body.get("name", "Debug"))
             self.push_event("sessionStarted", sessionId=session["id"])
             return {"ok": True, "started": True, "lastSeq": self.seq, "session": session}
 
         if path == "/stop":
-            self.sessions.clear()
-            self.active_session_id = None
+            wanted = body.get("sessionId") or self.active_session_id
+            self.sessions = [s for s in self.sessions if s["id"] != wanted]
+            if self.active_session_id == wanted:
+                self.active_session_id = self.sessions[0]["id"] if self.sessions else None
             return {"ok": True, "stopped": True}
 
         if path == "/breakpoints":
