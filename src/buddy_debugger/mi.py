@@ -172,12 +172,21 @@ class _Parser:
             j += 1
         return j > self.i and j < len(self.s) and self.s[j] == "="
 
-    def tuple_(self) -> dict[str, Any]:
+    def tuple_(self) -> dict[str, Any] | list[Any]:
         self.expect("{")
         out: dict[str, Any] = {}
         if self.peek() == "}":
             self.i += 1
             return out
+        if self.peek() == '"':
+            # Not in gdb's grammar, but MI3 and older write a breakpoint's
+            # script this way: script={"printf ...","silent"}.
+            values = [self.cstring()]
+            while self.peek() == ",":
+                self.i += 1
+                values.append(self.cstring())
+            self.expect("}")
+            return values
         while True:
             name, val = self.result()
             _add(out, name, val)

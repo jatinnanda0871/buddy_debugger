@@ -90,6 +90,7 @@ SHARED_OPERATIONS = [
     ("breakpoint", "list"),
     ("breakpoint", "set"),
     ("breakpoint", "delete"),
+    ("inspect", "triage"),
     ("inspect", "backtrace"),
     ("inspect", "frame"),
     ("inspect", "eval"),

@@ -129,7 +129,7 @@ const ui = { mode: 'normal', executed: [], args: [], focusedThread: 1 };
 
 // -- the stand-in vscode module -------------------------------------------------
 
-const handlers = { trackerFactory: null, started: [], terminated: [] };
+const handlers = { trackerFactory: null, started: [], terminated: [], taskStarted: [], taskEnded: [] };
 const disposable = { dispose() {} };
 
 class Position { constructor(line, character) { this.line = line; this.character = character; } }
@@ -145,8 +145,49 @@ class FunctionBreakpoint extends Breakpoint {
   constructor(functionName, ...rest) { super(...rest); this.functionName = functionName; }
 }
 
+// An open document and an editor on it, scripted by a case's `editor`:
+// {file, scheme, text, dirty, start: [line, char], end: [line, char]}.
+function makeEditor(spec) {
+  const lines = spec.text.split('\n');
+  const at = ([line, character]) => ({ line, character });
+  const [start, end] = [at(spec.start), at(spec.end || spec.start)];
+  return {
+    document: {
+      uri: { scheme: spec.scheme || 'file', fsPath: spec.file, toString: () => `${spec.scheme}:${spec.file}` },
+      languageId: 'cpp',
+      isDirty: !!spec.dirty,
+      isClosed: false,
+      lineCount: lines.length,
+      lineAt: (i) => ({ text: lines[i] }),
+      getText: () => {
+        const picked = lines.slice(start.line, end.line + 1);
+        picked[picked.length - 1] = picked[picked.length - 1].slice(0, end.character);
+        picked[0] = picked[0].slice(start.character);
+        return picked.join('\n');
+      },
+    },
+    selection: { start, end, active: end, isEmpty: !spec.end },
+  };
+}
+
+/** Run a scripted task: VS Code announces its process, then how it ended. */
+function runTask({ name, exitCode, neverEnds }) {
+  const execution = { task: { name, source: 'Workspace' } };
+  for (const cb of handlers.taskStarted) cb({ execution, processId: 1 });
+  if (!neverEnds) for (const cb of handlers.taskEnded) cb({ execution, exitCode });
+}
+
+let diagnostics = [];
+
 const vscode = {
+  tasks: {
+    onDidStartTaskProcess(cb) { handlers.taskStarted.push(cb); return disposable; },
+    onDidEndTaskProcess(cb) { handlers.taskEnded.push(cb); return disposable; },
+  },
+  languages: { getDiagnostics: () => diagnostics },
   window: {
+    activeTextEditor: undefined,
+    visibleTextEditors: [],
     createOutputChannel: () => ({ appendLine() {}, show() {}, dispose() {} }),
     createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
     showInformationMessage: () => Promise.resolve(),
@@ -189,6 +230,7 @@ const vscode = {
   workspace: {
     name: 'harness',
     workspaceFolders: [],
+    textDocuments: [],
     getConfiguration: () => ({ get: (_key, fallback) => fallback }),
   },
   env: { clipboard: { writeText: () => Promise.resolve() } },
@@ -306,6 +348,32 @@ async function main() {
       if (step.will && tracker.onWillReceiveMessage) tracker.onWillReceiveMessage(step.will);
       if (step.did) tracker.onDidSendMessage(step.did);
     }
+    if (testCase.workspaceFolder !== undefined) {
+      const at = testCase.workspaceFolder;
+      vscode.workspace.workspaceFolders = at ? [{ name: 'proj', uri: { fsPath: at } }] : [];
+    }
+    const editors = (testCase.editors || []).map(makeEditor);
+    vscode.window.activeTextEditor = editors[0];
+    vscode.window.visibleTextEditors = editors;
+    vscode.workspace.textDocuments = editors.map((e) => e.document);
+    if (testCase.diagnostics) {
+      diagnostics = testCase.diagnostics.map(([file, list]) => [
+        { scheme: 'file', fsPath: file },
+        list.map(([line, severity, message, source, code]) => ({
+          range: { start: { line, character: 4 } }, severity, message, source, code,
+        })),
+      ]);
+    }
+    for (const task of testCase.tasksBefore || []) runTask(task);
+    // `launch`: the tasks it runs, then 'refused', 'started' or 'asking' (a
+    // dialog nobody answers, so startDebugging never settles).
+    vscode.debug.startDebugging = async () => {
+      const { tasks = [], outcome = 'refused' } = testCase.launch || {};
+      tasks.forEach(runTask);
+      if (outcome === 'asking') return new Promise(() => {});
+      if (outcome === 'started') for (const cb of handlers.started) cb(second);
+      return outcome === 'started';
+    };
     ui.mode = testCase.uiMode || 'normal';
     ui.executed = [];
     ui.args = [];

@@ -17,10 +17,12 @@ import subprocess
 from typing import Any
 
 from .guard import bounded_float, bounded_int, mi_quote, single_line
-from .session import GdbError, GdbSession, StopEvent
+from .session import GdbError, GdbSession, GdbStartupError, StopEvent
 
 #: Cap on any single blob of text handed back to the model.
 MAX_TEXT = 12_000
+#: Cap on one variable's value in a stop report.
+MAX_LOCAL_TEXT = 1_000
 DEFAULT_STOP_TIMEOUT = 30.0
 
 # Upper bounds on caller-supplied sizes. Each one stops a single request from
@@ -38,6 +40,25 @@ MAX_GLOBALS = 10_000
 MAX_WRITE_BYTES = 64 * 1024
 #: Concurrent gdb processes per Debugger; each one is a real subprocess.
 MAX_SESSIONS = 16
+
+MAX_TRACE_HITS = 1_000
+MAX_TRACE_EXPRESSIONS = 20
+#: Cap on one traced value, and on all of a trace's values together.
+MAX_TRACE_VALUE = 300
+MAX_TRACE_TEXT = 40_000
+MAX_TRIAGE_FRAMES = 30
+MAX_TRIAGE_THREADS = 200
+
+#: Signals raised by a faulting instruction, as Linux numbers them, and
+#: whether `si_addr` is then the address of the bad access.
+_FAULT_SIGNALS = {4: ("SIGILL", False), 7: ("SIGBUS", True), 8: ("SIGFPE", False), 11: ("SIGSEGV", True)}
+#: Other signals a core dump commonly ends with.
+_OTHER_SIGNALS = {3: "SIGQUIT", 5: "SIGTRAP", 6: "SIGABRT"}
+#: x86 registers that `info registers general` lists but a crash rarely needs.
+_DULL_REGISTERS = re.compile(r"^(k[0-7]|[c-gs]s|[fg]s_base)$")
+
+#: What an optional part of a report may fail with without failing the report.
+_SOFT_FAILURES = (GdbError, asyncio.TimeoutError)
 
 #: `record` methods gdb accepts (`record full`, `record btrace pt`, ...).
 _RECORD_METHOD = re.compile(r"^[a-z][a-z-]*( [a-z][a-z-]*)?$")
@@ -277,6 +298,123 @@ async def describe_stop(stop: StopEvent | None, *, running: bool) -> dict[str, A
     return out
 
 
+#: Values that stand in for contents: gdb's elision (`{0x1, 0x2...}`) and
+#: errors, and the debug adapters' summaries (`{...}`, `[16]`).
+_PARTIAL_VALUE = re.compile(r"\.\.\.|^\[\d+\]$|^<error")
+_QUOTED = re.compile(r'"(?:\\.|[^"\\])*"')
+
+
+def _excerpts(old: Any, new: Any, limit: int = MAX_LOCAL_TEXT) -> tuple[Any, Any]:
+    """Both values cut to `limit`, around where they first differ."""
+    if not (isinstance(old, str) and isinstance(new, str)) or max(len(old), len(new)) <= limit:
+        return old, new
+    same = len(os.path.commonprefix([old, new]))
+    start = max(0, same - limit // 2)
+
+    def cut(text: str) -> str:
+        end = start + limit
+        return ("[...]" if start else "") + text[start:end] + ("[...]" if len(text) > end else "")
+
+    return cut(old), cut(new)
+
+
+def diff_locals(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """What changed between two {name: value} snapshots of the same scope.
+
+    A value that looks the same but was only partly shown (a long array, an
+    adapter's `{...}`) is listed apart: calling it unchanged would be a guess.
+    """
+    changed, partly = [], []
+    for name, value in current.items():
+        if baseline.get(name) != value:
+            old, new = _excerpts(baseline.get(name), value)
+            changed.append({"name": name, "old": old, "new": new})
+        elif value is None or _PARTIAL_VALUE.search(_QUOTED.sub('""', str(value))):
+            partly.append(name)
+    out: dict[str, Any] = {"changed_variables": changed}
+    unchanged = len(current) - len(changed) - len(partly)
+    if unchanged:
+        out["unchanged_count"] = unchanged
+    if partly:
+        out["partly_compared"] = partly
+    return out
+
+
+def _clip_values(variables: list[Any], limit: int = MAX_LOCAL_TEXT) -> list[Any]:
+    """Variables for a result, with over-long values cut."""
+    return [
+        {**v, "value": truncate(v["value"], limit)}
+        if isinstance(v, dict) and isinstance(v.get("value"), str)
+        else v
+        for v in variables
+    ]
+
+
+async def _stack_variables(gdb: GdbSession, frame: str = "") -> list[Any]:
+    """Locals and arguments with name, type and value.
+
+    `frame` is an optional ` --thread N --frame M`. --simple-values gives the
+    types but no value for structs, arrays and classes; --all-values gives
+    every value but no types. So compound variables take both.
+    """
+    result = await gdb.send(f"-stack-list-variables{frame} --simple-values")
+    variables = _as_list(result.payload.get("variables"))
+    if all(not isinstance(v, dict) or "value" in v for v in variables):
+        return variables
+    try:
+        result = await gdb.send(f"-stack-list-variables{frame} --all-values")
+    except (GdbError, asyncio.TimeoutError):
+        return variables
+    full = _as_list(result.payload.get("variables"))
+    names = [v.get("name") if isinstance(v, dict) else None for v in variables]
+    if names != [v.get("name") if isinstance(v, dict) else None for v in full]:
+        return variables
+    return [
+        {**v, "value": f["value"]} if isinstance(v, dict) and "value" in f else v
+        for v, f in zip(variables, full)
+    ]
+
+
+def describe_fault(signo: int | None, code: int | None, addr: int | None) -> dict[str, Any] | None:
+    """The signal and bad address out of a Linux siginfo, as far as they mean anything."""
+    if signo in _OTHER_SIGNALS:
+        return {"signal": _OTHER_SIGNALS[signo]}
+    if signo not in _FAULT_SIGNALS:
+        return None
+    name, has_address = _FAULT_SIGNALS[signo]
+    out: dict[str, Any] = {"signal": name}
+    if code is None:
+        return out
+    if code <= 0 or code >= 0x80000000:
+        out["note"] = "Sent by a process (kill/raise), not caused by a bad instruction."
+    elif code == 0x80:
+        out["note"] = (
+            "The kernel recorded no address. On x86-64 this usually means a non-canonical "
+            "(garbage) pointer: look for one in `registers`."
+        )
+    elif has_address and addr is not None:
+        out["address"] = hex(addr)
+        if addr < 0x1000:
+            out["note"] = "Near zero: likely a member or element reached through a null pointer."
+    return out
+
+
+def parse_registers(text: str) -> dict[str, str]:
+    """{name: hex value} out of `info registers general`."""
+    found = re.findall(r"^\s*([A-Za-z]\w*)\s+(0x[0-9a-fA-F]+)\b", text, re.M)
+    return {name: value for name, value in found if not _DULL_REGISTERS.match(name)}
+
+
+def _add_output(gdb: GdbSession, out: dict[str, Any], limit: int = 4000) -> None:
+    """Fold in whatever the program and dprintf breakpoints have printed."""
+    for key, text in (
+        ("program_output", gdb.read_program_output()),
+        ("dprintf_output", gdb.read_dprintf_output()),
+    ):
+        if text:
+            out[key] = truncate(text, limit)
+
+
 def _join_args(args: list[str] | str) -> str:
     """Program arguments for -exec-arguments, as one line.
 
@@ -294,6 +432,30 @@ def _join_args(args: list[str] | str) -> str:
     if os.name == "nt":
         return subprocess.list2cmdline(items)
     return " ".join(shlex.quote(a) for a in items)
+
+
+def _trace_expressions(expressions: Any) -> list[str]:
+    if not isinstance(expressions, (list, tuple)) or not expressions:
+        raise ValueError("expressions must be a non-empty list of C/C++ expressions")
+    if len(expressions) > MAX_TRACE_EXPRESSIONS:
+        raise ValueError(f"at most {MAX_TRACE_EXPRESSIONS} expressions, got {len(expressions)}")
+    quoted = []
+    for i, expression in enumerate(expressions):
+        if not isinstance(expression, str) or not expression.strip():
+            raise ValueError(f"expressions[{i}] must be a non-empty string")
+        quoted.append(mi_quote(expression, f"expressions[{i}]"))
+    return quoted
+
+
+async def _trace_value(gdb: GdbSession, quoted: str) -> str:
+    """One expression's value on one line; a failure is that cell's, not the trace's."""
+    try:
+        async with gdb.eval_lock:
+            result = await gdb.send(f"-data-evaluate-expression {quoted}")
+    except GdbError as exc:
+        return f"<error: {str(exc)[:MAX_TRACE_VALUE]}>"
+    value = re.sub(r"\n\s*", " ", str(result.payload.get("value", "")))
+    return value if len(value) <= MAX_TRACE_VALUE else value[:MAX_TRACE_VALUE] + "[...]"
 
 
 def require_writes(allow_writes: Any, what: str) -> None:
@@ -681,6 +843,7 @@ class Debugger:
         core_path = os.path.abspath(os.path.expanduser(single_line(core, "core")))
         if not os.path.exists(core_path):
             raise ValueError(f"Core file not found: {core_path}")
+        gdb.last_stop = None
         # No MI command for core files; the CLI one is the supported route.
         output = await gdb.console(f"core-file {core_path}", timeout=120)
         gdb.core_file = core_path
@@ -808,9 +971,7 @@ class Debugger:
                 "for the next stop, or gdb_exec(operation='interrupt') to halt it now."
             ),
         }
-        output = gdb.read_program_output()
-        if output:
-            out["program_output"] = truncate(output, 4000)
+        _add_output(gdb, out)
         return out
 
     async def wait_stop(
@@ -870,6 +1031,113 @@ class Debugger:
                 "interrupts while busy; retry with a longer timeout, or stop the session."
             )
         return out
+
+    async def trace(
+        self,
+        location: str,
+        expressions: list[str],
+        *,
+        session: str = "default",
+        max_hits: int = 20,
+        condition: str | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, Any]:
+        """Record `expressions` at each of the next `max_hits` hits of `location`.
+
+        Runs the stop / evaluate / continue loop here rather than one tool
+        call per stop. The program is left stopped -- at the last recorded
+        hit, at whatever else stopped it, or halted when time ran out -- and
+        the breakpoint used is removed.
+        """
+        gdb = self.get(session)
+        quoted = _trace_expressions(expressions)
+        max_hits = bounded_int(max_hits, "max_hits", 1, MAX_TRACE_HITS)
+        timeout = bounded_float(timeout, "timeout", 0, MAX_TIMEOUT)
+        if gdb.running:
+            raise ValueError("The program is running; gdb_exec(operation='interrupt') it before tracing.")
+        condition_arg = f"-c {mi_quote(condition, 'condition')} " if condition else ""
+        inserted = await gdb.send(f"-break-insert {condition_arg}{mi_quote(location, 'location')}")
+        bkpt = inserted.payload.get("bkpt")
+        number = str(bkpt.get("number")) if isinstance(bkpt, dict) else ""
+
+        rows: list[list[Any]] = []
+        size = 0
+        ended = "max_hits"
+        stop: StopEvent | None = None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        left_behind = False
+        try:
+            while len(rows) < max_hits:
+                remaining = deadline - loop.time()
+                if size > MAX_TRACE_TEXT:
+                    ended = "size_limit"
+                    break
+                if rows and remaining <= 0:
+                    ended = "timeout"
+                    break
+                _result, stop = await gdb.execute("-exec-continue", stop_timeout=max(0.0, remaining))
+                if stop is None:
+                    ended = "timeout"
+                    stop = await gdb.interrupt()
+                    gdb.drain_stops()
+                if stop is None or not await self._is_trace_hit(gdb, stop, number, len(rows)):
+                    if ended != "timeout":
+                        ended = "exited" if stop is not None and stop.exited else "other_stop"
+                    break
+                row = [stop.payload.get("thread-id"), *[await _trace_value(gdb, q) for q in quoted]]
+                size += sum(len(str(cell)) for cell in row)
+                rows.append(row)
+                if ended == "timeout":
+                    break
+        except GdbError as exc:
+            if "not being run" in str(exc):
+                raise GdbError(
+                    f"{exc} -- start it first, e.g. gdb_exec(operation='run'), then trace."
+                ) from exc
+            raise
+        finally:
+            # Its own task, so a cancelled call still leaves no breakpoint behind.
+            left_behind = not await asyncio.shield(
+                asyncio.ensure_future(self._end_trace(gdb, number))
+            )
+
+        out: dict[str, Any] = {
+            "location": location,
+            "columns": ["thread", *expressions],
+            "rows": rows,
+            "hits": len(rows),
+            "ended": ended,
+        }
+        if left_behind:
+            out["warning"] = f"Breakpoint {number} could not be removed; delete it once the program stops."
+        out["stop"] = await self._exec_result(gdb, stop)
+        return out
+
+    async def _is_trace_hit(
+        self, gdb: GdbSession, stop: StopEvent, number: str, hits: int
+    ) -> bool:
+        if stop.exited or stop.reason != "breakpoint-hit":
+            return False
+        if str(stop.payload.get("bkptno")) == number:
+            return True
+        # With several breakpoints at one address gdb names only the first,
+        # but counts the hit on each of them.
+        result = await gdb.send("-break-list")
+        for entry in _as_list(result.payload.get("BreakpointTable", {}).get("body")):
+            if isinstance(entry, dict) and str(entry.get("number")) == number:
+                times = str(entry.get("times"))
+                return times.isdigit() and int(times) > hits
+        return False
+
+    async def _end_trace(self, gdb: GdbSession, number: str) -> bool:
+        """Remove a trace's breakpoint, halting the program first if need be."""
+        with contextlib.suppress(GdbError, GdbStartupError, asyncio.TimeoutError):
+            if gdb.running:
+                await gdb.interrupt(timeout=5)
+            await gdb.send(f"-break-delete {number}", timeout=10)
+            return True
+        return not gdb.alive
 
     async def record(
         self,
@@ -941,9 +1209,7 @@ class Debugger:
         diff = await self._diff_locals(gdb, stop)
         if diff:
             out.update(diff)
-        output = gdb.read_program_output()
-        if output:
-            out["program_output"] = truncate(output, 4000)
+        _add_output(gdb, out)
         return out
 
     async def _diff_locals(
@@ -966,10 +1232,9 @@ class Debugger:
         frame = stop.payload.get("frame")
         scope = frame.get("func") if isinstance(frame, dict) else None
         try:
-            result = await gdb.send("-stack-list-variables --simple-values")
+            variables = await _stack_variables(gdb)
         except GdbError:
             return None
-        variables = _as_list(result.payload.get("variables"))
         current = {
             v.get("name"): v.get("value")
             for v in variables
@@ -982,17 +1247,8 @@ class Debugger:
         gdb.locals_baseline_scope = scope
 
         if baseline is None or not same_scope:
-            return {"variables": variables}
-
-        changed = [
-            {"name": name, "old": baseline.get(name), "new": value}
-            for name, value in current.items()
-            if baseline.get(name) != value
-        ]
-        out: dict[str, Any] = {"changed_variables": changed}
-        if len(current) > len(changed):
-            out["unchanged_count"] = len(current) - len(changed)
-        return out
+            return {"variables": _clip_values(variables)}
+        return diff_locals(baseline, current)
 
     # -- breakpoints --------------------------------------------------------
 
@@ -1159,10 +1415,126 @@ class Debugger:
         frames = _as_list(result.payload.get("stack"))
         out: dict[str, Any] = {"frames": frames, "frame_count": len(frames)}
         if full:
-            locals_result = await gdb.send(
-                f"-stack-list-variables{thread_arg} --simple-values"
+            out["variables"] = _clip_values(await _stack_variables(gdb, thread_arg))
+        return out
+
+    async def triage(
+        self, *, session: str = "default", frames: int = 5, max_threads: int = 20
+    ) -> dict[str, Any]:
+        """Why and where the program stopped, in one answer.
+
+        The stack and locals are required; every other part is best effort
+        and, when the target cannot provide it, named under `unavailable`.
+        """
+        gdb = self.get(session)
+        frames = bounded_int(frames, "frames", 0, MAX_TRIAGE_FRAMES)
+        max_threads = bounded_int(max_threads, "max_threads", 0, MAX_TRIAGE_THREADS)
+        if gdb.running:
+            raise ValueError(
+                "The program is running; gdb_exec(operation='interrupt') it before triage."
             )
-            out["variables"] = _as_list(locals_result.payload.get("variables"))
+        out: dict[str, Any] = {}
+        unavailable: dict[str, str] = {}
+
+        stop = gdb.last_stop  # load_core clears it, so one here is the live program's
+        thread = None
+        if stop is not None and not stop.exited:
+            out["reason"] = stop.reason
+            for key, name in (("signal-name", "signal"), ("signal-meaning", "signal_meaning")):
+                if key in stop.payload:
+                    out[name] = stop.payload[key]
+            thread = to_int(stop.payload.get("thread-id"))
+        elif gdb.core_file:
+            out["core_file"] = gdb.core_file
+        listing: dict[str, Any] = {}
+        try:
+            listing = await self.list_threads(session=session)
+        except _SOFT_FAILURES as exc:
+            unavailable["threads"] = str(exc)
+        if thread is None:
+            thread = to_int(listing.get("current_thread_id"))
+        at = f" --thread {thread}" if thread is not None else ""
+
+        try:
+            stack = await self.backtrace(session=session, limit=30, thread=thread)
+        except GdbError as exc:
+            raise GdbError(
+                f"nothing to triage: {exc} Run or attach to a program, or load a core, first."
+            ) from exc
+        if thread is not None:
+            out["thread_id"] = thread
+
+        if "core_file" in out or "signal" in out:
+            # Only Linux targets have $_siginfo, hence the suppress.
+            with contextlib.suppress(*_SOFT_FAILURES):
+                parts = []
+                for field in ("si_signo", "si_code", "_sifields._sigfault.si_addr"):
+                    result = await gdb.send(
+                        f'-data-evaluate-expression{at} "$_siginfo.{field}"'
+                    )
+                    parts.append(to_int(str(result.payload.get("value")).split(" ")[0]))
+                fault = describe_fault(*parts)
+                if fault:
+                    out["fault"] = fault
+
+        listed = [f for f in stack["frames"] if isinstance(f, dict)]
+        with_source = [f for f in listed if to_int(f.get("line")) is not None]
+        for frame in with_source[:frames]:
+            try:
+                variables = await _stack_variables(gdb, f"{at} --frame {frame.get('level')}")
+            except _SOFT_FAILURES as exc:
+                unavailable.setdefault("locals", str(exc))
+                continue
+            frame["variables"] = _clip_values(variables)
+        for frame in with_source:
+            ctx = await asyncio.to_thread(source_context, frame.get("fullname"), frame.get("line"))
+            if ctx:
+                out["source"] = {"frame": frame.get("level"), "lines": ctx}
+                break
+        out["backtrace"] = listed
+
+        try:
+            result = await gdb.send(
+                f'-data-disassemble{at} --frame 0 -s "$pc" -e "$pc + 1" -- 0'
+            )
+            instructions = _as_list(result.payload.get("asm_insns"))
+            if instructions and isinstance(instructions[0], dict):
+                out["instruction"] = instructions[0].get("inst")
+        except _SOFT_FAILURES as exc:
+            unavailable["instruction"] = str(exc)
+        try:
+            result = await gdb.send(
+                f'-interpreter-exec{at} --frame 0 console "info registers general"'
+            )
+            out["registers"] = parse_registers(result.console)
+        except _SOFT_FAILURES as exc:
+            unavailable["registers"] = str(exc)
+
+        threads = [t for t in listing.get("threads", []) if isinstance(t, dict)]
+        others = []
+        for entry in threads:
+            if to_int(entry.get("id")) == thread:
+                continue
+            top = entry.get("frame") if isinstance(entry.get("frame"), dict) else {}
+            others.append(
+                {
+                    key: value
+                    for key, value in (
+                        ("id", entry.get("id")),
+                        ("name", entry.get("name") or entry.get("target-id")),
+                        ("func", top.get("func")),
+                        ("file", top.get("file")),
+                        ("line", top.get("line")),
+                    )
+                    if value is not None
+                }
+            )
+        if threads:
+            out["thread_count"] = len(threads)
+        if others and max_threads:
+            out["other_threads"] = others[:max_threads]
+        if unavailable:
+            out["unavailable"] = unavailable
         return out
 
     async def select_frame(
@@ -1173,10 +1545,9 @@ class Debugger:
         await gdb.send(f"-stack-select-frame {level}")
         info = await gdb.send("-stack-info-frame")
         frame = info.payload.get("frame", {})
-        variables = await gdb.send("-stack-list-variables --simple-values")
         out: dict[str, Any] = {
             "frame": frame,
-            "variables": _as_list(variables.payload.get("variables")),
+            "variables": _clip_values(await _stack_variables(gdb), 4000),
         }
         if isinstance(frame, dict):
             ctx = await asyncio.to_thread(
@@ -1552,7 +1923,10 @@ class Debugger:
         gdb = self.get(session)
         text = truncate(gdb.read_program_output(), 8000)
         out: dict[str, Any] = {"output": text}
-        if not text:
+        printed = truncate(gdb.read_dprintf_output(), 8000)
+        if printed:
+            out["dprintf_output"] = printed
+        if not text and not printed:
             # Reads drain the buffer, and every stop folds pending output into
             # its own result. Empty means "nothing new", not "printed nothing".
             out["note"] = (

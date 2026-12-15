@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "buddy-debugger"
-version = "0.2.0"
+version = "0.2.1"
 description = "Drive GDB from an AI agent over GDB/MI, via MCP or as a plain library."
 requires-python = ">=3.10"
 license = { text = "MIT" }

@@ -72,13 +72,19 @@ class FakeBridge:
         self.breakpoints: list[dict[str, Any]] = []
         self.configs: list[dict[str, Any]] = []
         self.launch_should_fail = False
+        #: Tasks the next launch runs; those with an exit code count as failed.
+        self.launch_tasks: list[dict[str, Any]] = []
+        self.editor: dict[str, Any] | None = None
+        self.problems: list[dict[str, Any]] = []
+        self.tasks: list[dict[str, Any]] = []
         #: Appended verbatim to every /events answer: junk a buggy or
         #: future bridge might send, to test the client tolerates it.
         self.extra_events: list[Any] = []
         #: What /status advertises, as the extension's FEATURES; set to None
         #: to play a bridge from before these existed.
         self.features: list[str] | None = [
-            "resumeTracking", "uiResume", "breakpointIds", "multiSession",
+            "resumeTracking", "uiResume", "breakpointIds", "multiSession", "logpointOutput",
+            "editorContext",
         ]
 
         #: every DAP command the client sent, for assertions
@@ -237,7 +243,7 @@ class FakeBridge:
             }
             if self.features is not None:
                 status["features"] = self.features
-                status["version"] = "0.2.0"
+                status["version"] = "0.2.1"
             return status
 
         if path == "/request":
@@ -312,14 +318,38 @@ class FakeBridge:
                 ],
             }
 
+        if path in ("/editor", "/problems") and "editorContext" not in (self.features or []):
+            raise RuntimeError(f"unknown route {path}")
+
+        if path == "/editor":
+            return {"ok": True, "editor": self.editor, "openFiles": []}
+
+        if path == "/problems":
+            order = ["error", "warning", "info", "hint"]
+            worst = order.index(query["severity"])
+            found = [p for p in self.problems if order.index(p["severity"]) <= worst]
+            counts = {s: sum(p["severity"] == s for p in self.problems) for s in order}
+            return {
+                "ok": True, "counts": counts, "matching": len(found),
+                "problems": found, "tasks": self.tasks,
+            }
+
         if path == "/launch":
+            ran = []
+            for task in self.launch_tasks:
+                started = self.push_event("taskStarted", name=task["name"])
+                ran.append({"startedAt": started["seq"], **task})
+            self.tasks += ran
             if self.launch_should_fail:
                 raise RuntimeError("VS Code refused to start the configuration")
             taken = {s["id"] for s in self.sessions}
             fresh = next(f"s{n}" for n in range(1, 1000) if f"s{n}" not in taken)
             session = self.add_session(id=fresh, name=body.get("name", "Debug"))
             self.push_event("sessionStarted", sessionId=session["id"])
-            return {"ok": True, "started": True, "lastSeq": self.seq, "session": session}
+            return {
+                "ok": True, "started": True, "lastSeq": self.seq, "session": session,
+                "failedTasks": [t for t in ran if t["exitCode"]],
+            }
 
         if path == "/stop":
             wanted = body.get("sessionId") or self.active_session_id

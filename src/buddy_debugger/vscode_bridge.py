@@ -30,9 +30,14 @@ from .guard import bounded_float, bounded_int, check_console_command, single_lin
 from .tools import (
     MAX_MEMORY_WORDS,
     MAX_TIMEOUT,
+    MAX_TRIAGE_FRAMES,
+    MAX_TRIAGE_THREADS,
     WORD_SIZES,
     build_word_rows,
+    describe_fault,
+    diff_locals,
     hex_bytes,
+    parse_registers,
     require_writes,
     render_rows,
     source_context,
@@ -154,7 +159,7 @@ _RAW_RESUMES = {
 }
 
 #: The newest thing the extension advertises; without it, it is out of date.
-_CURRENT_FEATURE = "multiSession"
+_CURRENT_FEATURE = "editorContext"
 
 #: Largest HTTP answer the client will buffer from the bridge.
 MAX_RESPONSE = 64 * 1024 * 1024
@@ -163,6 +168,23 @@ MAX_EXPAND_DEPTH = 5
 MAX_CHILDREN = 1_000
 MAX_FRAMES = 10_000
 MAX_INSTRUCTIONS = 5_000
+
+
+MAX_EDITOR_CONTEXT = 100
+MAX_PROBLEMS = 200
+#: Longest path to filter problems by; it travels in the request's URL, and
+#: Node refuses request headers over 16 KiB (a character can take 12 bytes).
+MAX_FILE_FILTER = 1_000
+
+#: Problem severities, worst first.
+SEVERITIES = ("error", "warning", "info", "hint")
+
+#: Problem sources that analyse code as it is edited. What they report did not
+#: necessarily break the build, so a failed launch lists compiler output first.
+_EDITOR_ANALYSERS = {"C/C++", "clangd", "clang", "Pylance", "Pyright", "rust-analyzer"}
+
+#: Most problems quoted with a failed launch.
+_LAUNCH_PROBLEMS = 10
 
 
 class BridgeError(RuntimeError):
@@ -540,6 +562,26 @@ class BridgeClient:
         )
 
 
+#: Why a failed build can come with no errors to show.
+_NO_MATCHER = (
+    "VS Code lists no errors for it. Its output is only parsed if the task in "
+    "tasks.json has a problemMatcher (for example \"$gcc\"); otherwise see the "
+    "Terminal panel."
+)
+
+
+def _task_text(task: dict[str, Any]) -> str:
+    return f"{task.get('name')} (exit code {task.get('exitCode')})"
+
+
+def _problem_text(problem: dict[str, Any]) -> str:
+    source = f" [{problem['source']}]" if problem.get("source") else ""
+    return (
+        f"{problem.get('file')}:{problem.get('line')}:{problem.get('column')}: "
+        f"{problem.get('severity')}: {problem.get('message')}{source}"
+    )
+
+
 class VSCodeDebugger:
     """Tool surface over the debug sessions of a VS Code window.
 
@@ -799,12 +841,28 @@ class VSCodeDebugger:
         # VS Code's own start (preLaunchTask build included) gets the budget,
         # but never less than a short floor: timeout=0 means "don't wait for
         # a stop", not "fail the launch instantly".
-        result = await client.call("POST", "/launch", body, timeout=max(timeout, 30.0))
+        try:
+            result = await client.call("POST", "/launch", body, timeout=max(timeout, 30.0))
+        except BridgeError as exc:
+            why = await self._why_launch_failed(before)
+            if not why:
+                raise
+            raise BridgeError(f"{exc}\n{why}") from exc
 
         out: dict[str, Any] = {
             "started": True,
             "session": result.get("session"),
         }
+        failed = result.get("failedTasks")
+        if isinstance(failed, list) and failed:
+            out["build"] = {
+                "warning": (
+                    "A build task failed, but VS Code started the program anyway: "
+                    "it may be an older build that lacks the latest changes."
+                ),
+                "failed_tasks": [_task_text(t) for t in failed if isinstance(t, dict)],
+                "problems": self._error_lines(await self._errors()),
+            }
         started = result.get("session")
         started = started if isinstance(started, dict) and started.get("id") else None
         # VS Code does not reliably select a new session while another one is
@@ -831,6 +889,46 @@ class VSCodeDebugger:
         out["stop"] = await self._describe_event(event)
         return out
 
+    async def _errors(self) -> dict[str, Any]:
+        """The bridge's errors and tasks; empty from an extension without them."""
+        try:
+            return await self.client().call("GET", "/problems?severity=error")
+        except BridgeError:
+            return {}
+
+    @staticmethod
+    def _error_lines(raw: dict[str, Any], *, compiler_only: bool = False) -> list[str]:
+        """The first few errors as text, the compiler's own before the editor's."""
+        problems = [p for p in raw.get("problems") or [] if isinstance(p, dict)]
+        problems.sort(key=lambda p: p.get("source") in _EDITOR_ANALYSERS)
+        if compiler_only:
+            problems = [p for p in problems if p.get("source") not in _EDITOR_ANALYSERS]
+        lines = [_problem_text(p) for p in problems[:_LAUNCH_PROBLEMS]]
+        if len(problems) > len(lines):
+            lines.append(
+                f"... {len(problems) - len(lines)} more: vsc_inspect(operation='problems')"
+            )
+        return lines
+
+    async def _why_launch_failed(self, since: int) -> str:
+        """The failed tasks and compiler errors behind a refused launch, if any."""
+        raw = await self._errors()
+        failed = [
+            _task_text(t)
+            for t in raw.get("tasks") or []
+            if isinstance(t, dict) and _seq_of(t.get("startedAt")) > since and t.get("exitCode")
+        ]
+        # With no failed task, the editor's own findings say nothing about why.
+        problems = self._error_lines(raw, compiler_only=not failed)
+        parts = []
+        if failed:
+            parts.append("Failed tasks: " + "; ".join(failed))
+        if problems:
+            parts.append("Problems VS Code lists:\n  " + "\n  ".join(problems))
+        elif failed:
+            parts.append(_NO_MATCHER)
+        return "\n".join(parts)
+
     @_one_session
     async def terminate(self) -> dict[str, Any]:
         raw = await self.client().status()
@@ -840,6 +938,73 @@ class VSCodeDebugger:
         if target is not None and self._bound is not None and self._bound["id"] == target["id"]:
             self._bound = None
         return result
+
+    # -- editor ---------------------------------------------------------------
+
+    async def _editor_side(self, path: str) -> dict[str, Any]:
+        """GET a route that older extensions don't have."""
+        try:
+            return await self.client(refresh=True).call("GET", path)
+        except BridgeError as exc:
+            if "unknown route" not in str(exc):
+                raise
+            raise BridgeError(
+                "The VS Code extension in this window is too old for this operation. "
+                "Re-run the installer, then reload the VS Code window."
+            ) from exc
+
+    async def editor(self, *, context_lines: int = 10) -> dict[str, Any]:
+        """What the user is looking at. Needs no debug session."""
+        context_lines = bounded_int(context_lines, "context_lines", 0, MAX_EDITOR_CONTEXT)
+        raw = await self._editor_side(f"/editor?context={context_lines}")
+        current = raw.get("editor")
+        out: dict[str, Any] = dict(current) if isinstance(current, dict) else {}
+        if not out:
+            out["note"] = "No file is open in an editor in this window."
+        selection = out.get("selection")
+        if isinstance(selection, dict):
+            out["selection"] = {
+                "start_line": selection.get("startLine"),
+                "end_line": selection.get("endLine"),
+                "text": selection.get("text"),
+            }
+        out["open_files"] = raw.get("openFiles", [])
+        return out
+
+    async def problems(
+        self,
+        *,
+        min_severity: str = "error",
+        file: str | None = None,
+        max_problems: int = 20,
+    ) -> dict[str, Any]:
+        """The Problems panel, and how recent tasks ended. Needs no debug session."""
+        if min_severity not in SEVERITIES:
+            raise ValueError(f"min_severity must be one of {', '.join(SEVERITIES)}")
+        if file is not None and (not isinstance(file, str) or not file.strip()):
+            raise ValueError("file must be a non-empty string")
+        if file is not None and len(file) > MAX_FILE_FILTER:
+            raise ValueError(f"file must be at most {MAX_FILE_FILTER} characters")
+        max_problems = bounded_int(max_problems, "max_problems", 1, MAX_PROBLEMS)
+        path = f"/problems?severity={min_severity}"
+        if file:
+            path += f"&file={quote(single_line(file, 'file'), safe='')}"
+        raw = await self._editor_side(path)
+        listed = [p for p in raw.get("problems") or [] if isinstance(p, dict)]
+        tasks = [t for t in raw.get("tasks") or [] if isinstance(t, dict)]
+        out: dict[str, Any] = {
+            "counts": raw.get("counts", {}),
+            "problems": listed[:max_problems],
+            "recent_tasks": [
+                {"name": t.get("name"), "exit_code": t.get("exitCode")} for t in tasks[-5:]
+            ],
+        }
+        omitted = _seq_of(raw.get("matching"), len(listed)) - len(out["problems"])
+        if omitted > 0:
+            out["omitted"] = omitted
+        if not listed and not file and tasks and tasks[-1].get("exitCode"):
+            out["note"] = f"The last task, {_task_text(tasks[-1])}, failed. {_NO_MATCHER}"
+        return out
 
     # -- execution ----------------------------------------------------------
 
@@ -1049,15 +1214,7 @@ class VSCodeDebugger:
         if baseline is None or not same_scope:
             return {"variables": variables}
 
-        changed = [
-            {"name": name, "old": baseline.get(name), "new": value}
-            for name, value in current.items()
-            if baseline.get(name) != value
-        ]
-        out: dict[str, Any] = {"changed_variables": changed}
-        if len(current) > len(changed):
-            out["unchanged_count"] = len(current) - len(changed)
-        return out
+        return diff_locals(baseline, current)
 
     # -- inspection ---------------------------------------------------------
 
@@ -1229,6 +1386,99 @@ class VSCodeDebugger:
             if children:
                 out["children"] = children
         return out
+
+    @_one_session
+    async def triage(self, *, frames: int = 5, max_threads: int = 20) -> dict[str, Any]:
+        """Why and where the session stopped, in one answer; see Debugger.triage()."""
+        frames = bounded_int(frames, "frames", 0, MAX_TRIAGE_FRAMES)
+        max_threads = bounded_int(max_threads, "max_threads", 0, MAX_TRIAGE_THREADS)
+        out = await self.status()
+        if out.get("state") != "stopped":
+            raise BridgeError(
+                f"nothing to triage: {out.get('state')}. "
+                + str(out.get("hint") or "The program must be stopped.")
+            )
+        for key in ("bridge", "extension_version", "workspace_folders", "last_seq", "session_count"):
+            out.pop(key, None)
+        session = await self._active_session() or {}
+        unavailable: dict[str, str] = {}
+
+        if (session.get("capabilities") or {}).get("supportsExceptionInfoRequest"):
+            # Adapters refuse this for a stop that is not an exception.
+            with contextlib.suppress(BridgeError):
+                info = await self._dap("exceptionInfo", {"threadId": await self._current_thread_id()})
+                if info:
+                    out["exception"] = info
+
+        trace = await self.backtrace(limit=30)
+        out["backtrace"] = trace["frames"]
+        out["total_frames"] = trace["total_frames"]
+        wanted = [f for f in trace["frames"] if f.get("file")][:frames]
+        for frame in wanted:
+            try:
+                scopes = (await self.frame(frame["id"]))["scopes"]
+            except BridgeError as exc:
+                unavailable.setdefault("locals", str(exc))
+                break
+            frame["variables"] = [
+                v
+                for scope in scopes
+                if (scope.get("name") or "").lower() not in ("registers", "globals")
+                for v in scope.get("variables", [])
+            ]
+        if wanted and not out.get("source"):
+            # The top frame is in a library; show the user's own code instead.
+            ctx = await asyncio.to_thread(source_context, wanted[0]["file"], wanted[0]["line"])
+            if ctx:
+                out["source"] = ctx
+
+        if session.get("type") in GDB_BACKED_TYPES:
+            await self._triage_gdb(out, unavailable)
+
+        try:
+            threads = (await self.threads())["threads"]
+            others = [t for t in threads if t.get("id") != trace["thread_id"]]
+            listed = []
+            for thread in others[:max_threads]:
+                entry = {"id": thread.get("id"), "name": thread.get("name")}
+                with contextlib.suppress(BridgeError):
+                    top = (await self.backtrace(thread_id=thread["id"], limit=1))["frames"]
+                    if top:
+                        entry.update(func=top[0]["name"], file=top[0]["file"], line=top[0]["line"])
+                listed.append(entry)
+            out["thread_count"] = len(threads)
+            if listed:
+                out["other_threads"] = listed
+        except BridgeError as exc:
+            unavailable["threads"] = str(exc)
+        if unavailable:
+            out["unavailable"] = unavailable
+        return out
+
+    async def _triage_gdb(self, out: dict[str, Any], unavailable: dict[str, str]) -> None:
+        """The parts of triage only gdb itself can answer."""
+
+        async def number(expression: str) -> int | None:
+            shown = (await self.exec_gdb(f"p/x {expression}"))["output"]
+            found = re.search(r"=\s*(0x[0-9a-fA-F]+)", shown)
+            return int(found.group(1), 16) if found else None
+
+        with contextlib.suppress(BridgeError):  # no siginfo on this target
+            fault = describe_fault(
+                await number("$_siginfo.si_signo"),
+                await number("$_siginfo.si_code"),
+                await number("$_siginfo._sifields._sigfault.si_addr"),
+            )
+            if fault:
+                out["fault"] = fault
+        try:
+            registers = parse_registers((await self.exec_gdb("info registers general"))["output"])
+            if registers:
+                out["registers"] = registers
+            else:
+                unavailable["registers"] = "gdb returned none"
+        except BridgeError as exc:
+            unavailable["registers"] = str(exc)
 
     async def _active_session(self) -> dict[str, Any] | None:
         """The session this call acts on; see _target()."""

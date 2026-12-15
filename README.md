@@ -79,7 +79,7 @@ The `gdb_*` tools need `gdb` on `PATH` (or `GDB_PATH`); the `vsc_*` tools don't.
 ```bash
 git clone https://github.com/jatinnanda0871/buddy_debugger.git && cd buddy_debugger
 pip install -e '.[dev]'                                                 # server + test deps
-cp -r vscode-extension ~/.vscode/extensions/tisec.buddy-debugger-bridge-0.2.0
+cp -r vscode-extension ~/.vscode/extensions/tisec.buddy-debugger-bridge-0.2.1
 ```
 
 On a Remote-SSH or Dev Containers host, copy the extension into
@@ -127,7 +127,7 @@ agent inspects your live session without relaunching it:
 
 ```
 vsc_session(operation="status")                       → stop reason, frame, source
-vsc_inspect(operation="backtrace")
+vsc_inspect(operation="triage")                       → crash: backtrace with locals, fault address, threads
 vsc_inspect(operation="frame", frame_id=id)           → locals and args
 vsc_inspect(operation="raw", command="thread apply all bt")
 ```
@@ -141,8 +141,30 @@ vsc_session(operation="launch", name="Debug my app")           → builds, runs,
 vsc_exec(operation="step") … vsc_session(operation="terminate")
 ```
 
+If the build fails, the launch error names the failed task and the compiler's
+errors, without waiting for someone to answer VS Code's "debug anyway?" dialog.
+
+**Point at code.** Put the cursor on a line or select some code and say "why is
+this null?". These need no debug session:
+
+```
+vsc_inspect(operation="editor")                       → file, cursor line, selection, unsaved edits
+vsc_inspect(operation="problems")                     → compiler errors, how recent tasks ended
+```
+
 **Post-mortem.** For example `gdb_session(operation="load_core", binary=…, core=…)`,
-then `gdb_inspect`.
+then `gdb_inspect(operation="triage")`: signal and faulting address,
+backtrace with locals, source, registers and the other threads, in one answer.
+
+**See how values change.** Instead of stopping at every iteration:
+
+```
+gdb_exec(operation="trace", location="parser.c:88",
+         expressions=["i", "buf->len"], max_hits=50)      → one table, a row per hit
+```
+
+In VS Code, set a logpoint: a breakpoint with a `logMessage` such as
+`"i={i} len={buf->len}"` prints instead of stopping.
 
 **Embedded and cross-architecture targets (ARM, AArch64, RISC-V, ...).**
 Connect to whatever serves the GDB remote protocol (OpenOCD, J-Link,
@@ -183,13 +205,13 @@ backends use the same names and arguments on both.
 | Tool | Operations |
 | --- | --- |
 | `gdb_session` | `start`, `stop`, `status`, `attach`, `connect`, `load_core`, `record` |
-| `gdb_exec` | `run`, `continue`, `interrupt`, `wait_stop`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
+| `gdb_exec` | `run`, `continue`, `interrupt`, `wait_stop`, `trace`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
 | `gdb_breakpoint` | `set`, `watch`, `list`, `delete`, `enable`, `disable`, `modify` |
-| `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
+| `gdb_inspect` | `triage`, `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
 | `vsc_session` | `status` (call this first), `select`, `configs`, `launch`, `terminate` |
 | `vsc_exec` | `continue`, `next`, `step`, `finish`, `pause`, `wait_stop` |
 | `vsc_breakpoint` | `list`, `set`, `delete`, `clear` |
-| `vsc_inspect` | `backtrace`, `frame`, `eval`, `threads`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `program_output`, `raw` |
+| `vsc_inspect` | `triage`, `backtrace`, `frame`, `eval`, `threads`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `program_output`, `editor`, `problems`, `raw` |
 
 `gdb_*` tools also take an optional `session` name, so you can hold several
 targets open at once.
@@ -223,7 +245,22 @@ Behaviour worth knowing:
   evaluation, with a warning, where the target can't do it.
 - **Every stop reports the whole picture:** reason, thread, frame, source lines
   and locals. Repeated stops in the same function return only the locals that
-  changed.
+  changed. Structs, arrays and containers are compared too; those only partly
+  shown (past 200 elements, or an adapter's `{...}`) are listed under
+  `partly_compared` rather than counted as unchanged.
+- **A trace cleans up after itself.** It ends after `max_hits`, at any other
+  stop, or on timeout, which halts the program; `ended` says which. The program
+  is left stopped and the trace's breakpoint is removed, also when the call is
+  cancelled.
+- **Logging breakpoints report back.** gdb's `dprintf` (through `raw`) comes
+  back as `dprintf_output`, and VS Code logpoints in `program_output`. A
+  logpoint needs some fixed text in its message: that is how its lines are
+  told apart from the rest of the Debug Console.
+- **Build errors come from VS Code's Problems panel.** A task's errors appear
+  there only if the task has a `problemMatcher` (such as `$gcc`) in
+  `tasks.json`. Without one, a failed launch can still name the task and its
+  exit code. `source` tells compiler errors (`gcc`) from the editor's own
+  analysis (`C/C++`, `clangd`).
 - **Globals aren't locals.** `frame` shows locals and arguments only; use
   `globals` with an anchored `pattern` such as `'^g_'`.
 - **Everything is hex,** on both backends. `memory` dumps rows with an ASCII
@@ -253,8 +290,9 @@ coexist.
 
 **HTTP routes** (each needs `Authorization: Bearer <token>`): `GET /status`,
 `POST /request` (any DAP request), `GET /events?since=N&wait=S` (long-poll for
-stops), `GET /output?sessionId=ID`, `GET /configs`, `POST /launch`,
-`POST /stop`, and `GET`/`POST /breakpoints`.
+stops), `GET /output?sessionId=ID`, `GET /configs`, `GET /editor?context=N`,
+`GET /problems?severity=S&file=F`, `POST /launch`, `POST /stop`, and
+`GET`/`POST /breakpoints`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -285,6 +323,8 @@ issues a new token) **/ Copy Endpoint Info**.
   `define`, `commands`, `if`, `while`, ...), since those hang the session.
   Use the one-line form (`python print(1)`) or put the block in a file and
   `source` it. Arguments containing newlines are refused for the same reason.
+- `editor` returns the file you have open and any text you selected, to the
+  agent only when it asks. That includes files such as `.env`.
 - The bridge socket is `0600`, with a fresh token per VS Code window.
 
 Anyone who can call these tools can read the target's memory and run commands

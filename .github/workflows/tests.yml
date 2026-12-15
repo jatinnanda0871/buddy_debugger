@@ -24,9 +24,9 @@ jobs:
       - run: pytest -q --ignore=tests/live
 
   live-gdb:
-    # tests/live/test_live_gdb.py compiles a C++ target and drives real gdb;
-    # it skips cleanly if either tool is missing, so this just proves the
-    # toolchain we install is enough for it to actually run.
+    # These tests compile C++ targets and drive real gdb;
+    # they skip cleanly if either tool is missing, so this just proves the
+    # toolchain we install is enough for them to actually run.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -35,4 +35,4 @@ jobs:
           python-version: "3.12"
       - run: sudo apt-get update && sudo apt-get install -y gdb clang
       - run: pip install -e ".[dev]"
-      - run: pytest -q tests/live/test_live_gdb.py
+      - run: pytest -q tests/live/test_live_gdb.py tests/live/test_live_debug_aids.py

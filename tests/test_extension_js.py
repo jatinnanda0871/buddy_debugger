@@ -107,6 +107,22 @@ def fast(limit_ms: int) -> Callable[[dict], None]:
 
 
 # (name, case, checks) -- run in this order, against one extension instance.
+
+def console(text):
+    return {"type": "event", "event": "output", "body": {"category": "console", "output": text}}
+
+
+#: Two lines of an unsaved file, the second partly selected.
+EDITOR = {"file": SRC, "text": "int a;\nint bb = 2;\nint c;", "dirty": True,
+          "start": [1, 4], "end": [1, 6]}
+
+#: [line from 0, severity, message, source, code]
+DIAGNOSTICS = [
+    [os.path.join(os.path.dirname(SRC), "util.h"), [[0, 1, "unused variable", "gcc", {"value": "W1"}]]],
+    [SRC, [[6, 0, "expected ';'", "gcc", 42], [7, 3, "use nullptr", "C/C++", None]]],
+]
+
+
 CASES: list[tuple[str, dict, list[Callable[[dict], None]]]] = [
     ("capabilities unknown before initialize",
      {"method": "GET", "path": "/status"},
@@ -269,6 +285,21 @@ CASES: list[tuple[str, dict, list[Callable[[dict], None]]]] = [
         "action": "remove", "breakpoints": ["x"]}}, [error_mentions(400, "object")]),
     ("delete with a bad id", {"path": "/breakpoints", "body": {
         "action": "remove", "breakpoints": [{"id": {"a": 1}}]}}, [error_mentions(400, "id")]),
+    # -- what logpoints print reaches the agent ------------------------------------------
+    ("set logpoints", {"path": "/breakpoints", "body": {"breakpoints": [
+        {"file": SRC, "line": 30, "logMessage": "len={len} (max \\{4\\})"},
+        {"file": SRC, "line": 31, "logMessage": "{only}{expressions}"}]}},
+     [ok, where(lambda o: o["json"]["breakpoints"][0]["logMessage"].startswith("len="), "a logpoint")]),
+    ("logpoint text is program output, the adapter's own chatter is not",
+     {"method": "GET", "path": "/output?sessionId=session-1", "adapterMessages": [
+         console("Loaded '/lib/libc.so'. Symbols loaded.\n"), console("len=17 (max {4})\r\n"),
+         console("chatter\nlen=18 (max {4})\nlen=19 elsewhere\n"),
+         {"type": "event", "event": "output", "body": {"category": "telemetry", "output": "len=1 (max {4})"}}]},
+     [ok, where(lambda o: o["json"]["output"] == "len=17 (max {4})\nlen=18 (max {4})\n", "only the logpoint lines")]),
+    ("remove the logpoints", {"path": "/breakpoints", "body": {"action": "clear"}}, [ok]),
+    ("without logpoints, console text is not program output",
+     {"method": "GET", "path": "/output?sessionId=session-1", "adapterMessages": [console("len=17 (max {4})\n")]},
+     [ok, where(lambda o: o["json"]["output"] == "", "nothing")]),
     # -- a second process, not the one selected in VS Code -------------------------------
     ("every process is listed, with what tells them apart",
      {"method": "GET", "path": "/status", "startSecond": True, "secondMessages": [
@@ -316,6 +347,62 @@ CASES: list[tuple[str, dict, list[Callable[[dict], None]]]] = [
      {"method": "GET", "path": "/status", "secondStillActive": True,
       "then": {"method": "GET", "path": "/status"}},
      [ok, where(lambda o: [s["id"] for s in o["then"]["json"]["sessions"]] == ["session-1"], "one left")]),
+    # -- what the user is looking at --------------------------------------------------------
+    ("the editor: cursor, selection and unsaved text",
+     {"method": "GET", "path": "/editor?context=1", "editors": [EDITOR]},
+     [ok, where(lambda o: (o["json"]["editor"]["file"], o["json"]["editor"]["line"]) == (SRC, 2), "line 2"),
+      where(lambda o: o["json"]["editor"]["unsaved"] is True, "unsaved"),
+      where(lambda o: o["json"]["editor"]["selection"] == {"startLine": 2, "endLine": 2, "text": "bb"}, "bb"),
+      where(lambda o: [(s["line"], s["current"]) for s in o["json"]["editor"]["source"]]
+            == [(1, False), (2, True), (3, False)], "all three lines"),
+      where(lambda o: o["json"]["openFiles"] == [{"file": SRC, "unsaved": True}], "the open file")]),
+    ("no context means only the cursor line, and no selection is left out",
+     {"method": "GET", "path": "/editor?context=0", "editors": [{**EDITOR, "end": None}]},
+     [ok, where(lambda o: [s["line"] for s in o["json"]["editor"]["source"]] == [2], "one line"),
+      where(lambda o: "selection" not in o["json"]["editor"], "no selection")]),
+    ("an output pane is not the user's editor",
+     {"method": "GET", "path": "/editor",
+      "editors": [{"file": "tasks", "scheme": "output", "text": "log", "start": [0, 0]}, EDITOR]},
+     [ok, where(lambda o: o["json"]["editor"]["file"] == SRC, "the source file"),
+      where(lambda o: len(o["json"]["openFiles"]) == 1, "one open file")]),
+    ("no editor open", {"method": "GET", "path": "/editor"},
+     [ok, where(lambda o: o["json"]["editor"] is None, "none")]),
+    ("junk editor context", {"method": "GET", "path": "/editor?context=abc", "editors": [EDITOR]}, [ok]),
+    # -- the Problems panel -----------------------------------------------------------------
+    ("errors only by default, with every kind counted",
+     {"method": "GET", "path": "/problems", "diagnostics": DIAGNOSTICS},
+     [ok, where(lambda o: o["json"]["counts"] == {"error": 1, "warning": 1, "info": 0, "hint": 1}, "counts"),
+      where(lambda o: o["json"]["problems"] == [{
+          "file": SRC, "line": 7, "column": 5, "severity": "error", "message": "expected ';'",
+          "source": "gcc", "code": 42}], "the error")]),
+    ("worst first", {"method": "GET", "path": "/problems?severity=hint"},
+     [ok, where(lambda o: [p["severity"] for p in o["json"]["problems"]] == ["error", "warning", "hint"], "order"),
+      where(lambda o: o["json"]["problems"][1]["code"] == "W1", "the code's value")]),
+    ("problems of one file, by the end of its path",
+     {"method": "GET", "path": "/problems?severity=hint&file=src/util.h"},
+     [ok, where(lambda o: [p["line"] for p in o["json"]["problems"]] == [1], "util.h only")]),
+    ("part of a file name is not the file", {"method": "GET", "path": "/problems?severity=hint&file=til.h"},
+     [ok, where(lambda o: o["json"]["problems"] == [], "nothing")]),
+    ("unknown severity", {"method": "GET", "path": "/problems?severity=fatal"}, [error_mentions(400, "severity")]),
+    # -- a launch whose build fails ------------------------------------------------------------
+    ("a failed build is reported while VS Code's dialog is still open",
+     {"path": "/launch", "body": {"name": "x"}, "workspaceFolder": os.path.dirname(SRC),
+      "launch": {"tasks": [{"name": "build", "exitCode": 2}], "outcome": "asking"},
+      "then": {"method": "GET", "path": "/problems"}},
+     [error_mentions(400, "build failed", "dialog"), fast(8000),
+      where(lambda o: [(t["name"], t["exitCode"]) for t in o["then"]["json"]["tasks"]] == [("build", 2)],
+            "the failed task")]),
+    ("a refused launch still says so",
+     {"path": "/launch", "body": {"name": "x"}, "launch": {"tasks": [{"name": "build", "exitCode": 2}]}},
+     [error_mentions(400, "refused"), fast(2000)]),
+    ("a launch that goes ahead names the tasks that failed, not earlier ones",
+     {"path": "/launch", "body": {"name": "x"}, "tasksBefore": [{"name": "lint", "exitCode": 1}],
+      "launch": {"tasks": [{"name": "gen", "exitCode": 0}, {"name": "build", "exitCode": 2}],
+                 "outcome": "started"}},
+     [ok, where(lambda o: o["json"]["session"]["id"] == "session-2", "the session"),
+      where(lambda o: [t["name"] for t in o["json"]["failedTasks"]] == ["build"], "build only")]),
+    ("close the workspace again",
+     {"method": "GET", "path": "/status", "endSecond": True, "workspaceFolder": None}, [ok]),
     ("unknown breakpoint action", {"path": "/breakpoints", "body": {"action": "explode"}},
      [error_mentions(400, "action")]),
 ]

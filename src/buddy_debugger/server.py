@@ -443,6 +443,28 @@ GDB_EXEC_OPS: dict[str, dict[str, Any]] = {
         "properties": {"timeout": {"type": "number", "default": 10, "description": "Seconds to wait for it to halt."}},
         "required": [],
     },
+    "trace": {
+        "description": (
+            "Watch values change over many hits without stopping for each: runs the program, "
+            "records `expressions` every time it reaches `location`, and returns one table. Use it "
+            "instead of repeated breakpoint/eval/continue calls. The program must be started and "
+            "stopped. Ends after max_hits, when anything else stops the program, or on timeout "
+            "(which halts it); `ended` says which. Leaves the program stopped and removes its own "
+            "breakpoint."
+        ),
+        "properties": {
+            "location": {"type": "string", "description": "e.g. 'foo.c:42', 'parse_header', '*0x400ab0'"},
+            "expressions": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "C/C++ expressions to record at each hit, e.g. ['i', 'buf->len'].",
+            },
+            "max_hits": {"type": "integer", "default": 20, "description": "Stop after this many hits (at most 1000)."},
+            "condition": {"type": "string", "description": "Only record hits where this expression is true."},
+            "timeout": {"type": "number", "default": 60, "description": "Seconds for the whole trace."},
+        },
+        "required": ["location", "expressions"],
+    },
     "wait_stop": {
         "description": "Wait for the next stop of a program that is running (after wait_for_stop=false, or a timed-out continue).",
         "properties": {"timeout": {"type": "number", "default": 60}},
@@ -498,6 +520,8 @@ async def _dispatch_gdb_exec(
         return await dbg.interrupt(session=session, **args)
     if operation == "wait_stop":
         return await dbg.wait_stop(session=session, **args)
+    if operation == "trace":
+        return await dbg.trace(session=session, **args)
     if operation in _GDB_STEP_KINDS:
         return await dbg.step(operation, session=session, **args)
     if operation.startswith("reverse-"):
@@ -599,7 +623,26 @@ async def _dispatch_gdb_breakpoint(
 
 # -- gdb_inspect --------------------------------------------------------------------
 
+#: Same fields on both backends.
+_TRIAGE_PROPS: dict[str, Any] = {
+    "frames": {
+        "type": "integer",
+        "default": 5,
+        "description": "How many frames (those with source) get their locals.",
+    },
+    "max_threads": {"type": "integer", "default": 20, "description": "How many other threads to list."},
+}
+
 GDB_INSPECT_OPS: dict[str, dict[str, Any]] = {
+    "triage": {
+        "description": (
+            "BEST FIRST CALL on a crash, an abort or a core dump. In one answer: signal and faulting "
+            "address, backtrace with locals, source, the faulting instruction, registers, and where "
+            "the other threads are."
+        ),
+        "properties": _TRIAGE_PROPS,
+        "required": [],
+    },
     "backtrace": {
         "description": "Call stack of the current (or given) thread.",
         "properties": {
@@ -766,6 +809,8 @@ async def _dispatch_gdb_inspect(
     dbg: Debugger, operation: str, session: str, args: dict[str, Any]
 ) -> dict[str, Any]:
     match operation:
+        case "triage":
+            return await dbg.triage(session=session, **args)
         case "backtrace":
             if "thread_id" in args:
                 args["thread"] = args.pop("thread_id")
@@ -812,7 +857,7 @@ TOOLS: list[Tool] = [
     ),
     _dispatch_tool(
         "gdb_exec",
-        "Advance or rewind execution and wait for the next stop. Forward operations: run, continue, interrupt, wait_stop, step, next, finish, stepi, nexti, until, return. Backward (requires gdb_session record first): reverse-continue, reverse-step, reverse-next, reverse-finish. run/continue accept wait_for_stop=false to return immediately.",
+        "Advance or rewind execution and wait for the next stop. Forward operations: run, continue, trace (record values over many hits), interrupt, wait_stop, step, next, finish, stepi, nexti, until, return. Backward (requires gdb_session record first): reverse-continue, reverse-step, reverse-next, reverse-finish. run/continue accept wait_for_stop=false to return immediately.",
         GDB_EXEC_OPS,
     ),
     _dispatch_tool(
@@ -822,7 +867,7 @@ TOOLS: list[Tool] = [
     ),
     _dispatch_tool(
         "gdb_inspect",
-        "Read-only: stack, locals, expressions, threads, registers, memory, globals, disassembly, source, captured program output, plus a raw-GDB-command escape hatch.",
+        "Read-only: crash triage, stack, locals, expressions, threads, registers, memory, globals, disassembly, source, captured program output, plus a raw-GDB-command escape hatch.",
         GDB_INSPECT_OPS,
     ),
 ]
@@ -890,7 +935,8 @@ VSC_SESSION_OPS: dict[str, dict[str, Any]] = {
         "description": (
             "Start a launch.json configuration -- exactly what pressing F5 does, "
             "including its preLaunchTask, envFile and args. Use this to run the "
-            "project after making changes."
+            "project after making changes. If the build fails, the error lists the "
+            "failed task and the compiler's errors."
         ),
         "properties": {
             "name": {"type": "string", "description": "Configuration name from launch.json."},
@@ -976,6 +1022,15 @@ async def _dispatch_vsc_exec(
 # -- vsc_inspect --------------------------------------------------------------------
 
 VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
+    "triage": {
+        "description": (
+            "BEST FIRST CALL on a crash or exception. In one answer: stop reason, backtrace with "
+            "locals, source, and where the other threads are; under cppdbg/gdb also the faulting "
+            "address and registers."
+        ),
+        "properties": _TRIAGE_PROPS,
+        "required": [],
+    },
     "threads": {
         "description": "List threads in the VS Code debug session.",
         "properties": {},
@@ -1074,6 +1129,46 @@ VSC_INSPECT_OPS: dict[str, dict[str, Any]] = {
 
 
 VSC_INSPECT_OPS.update(
+    {
+        "editor": {
+            "description": (
+                "What the user is looking at in VS Code: file, cursor line, selected text and "
+                "surrounding source, unsaved edits included. Use it when they say 'this "
+                "function' or 'here'. Needs no debug session."
+            ),
+            "properties": {
+                "context_lines": {
+                    "type": "integer",
+                    "default": 10,
+                    "description": "Source lines to show on each side of the cursor (0-100).",
+                },
+            },
+            "required": [],
+        },
+        "problems": {
+            "description": (
+                "Compiler and language-server errors from VS Code's Problems panel, and how "
+                "recent build tasks ended. Needs no debug session."
+            ),
+            "properties": {
+                "min_severity": {
+                    "type": "string",
+                    "enum": ["error", "warning", "info", "hint"],
+                    "default": "error",
+                    "description": "Least severe kind to include.",
+                },
+                "file": {
+                    "type": "string",
+                    "description": "Only this file: a full path, or the end of one.",
+                },
+                "max_problems": {"type": "integer", "default": 20},
+            },
+            "required": [],
+        },
+    }
+)
+
+VSC_INSPECT_OPS.update(
     _write_ops(
         # Same text as operation=memory: fields share one merged schema entry.
         "Hex address, a `pc` from operation=backtrace, or an expression.",
@@ -1087,6 +1182,8 @@ async def _dispatch_vsc_inspect(
     vsc: VSCodeDebugger, operation: str, args: dict[str, Any]
 ) -> dict[str, Any]:
     match operation:
+        case "triage":
+            return await vsc.triage(**args)
         case "threads":
             return await vsc.threads()
         case "backtrace":
@@ -1115,6 +1212,10 @@ async def _dispatch_vsc_inspect(
             return await vsc.set_variable(**args)
         case "globals":
             return await vsc.list_globals(**args)
+        case "editor":
+            return await vsc.editor(**args)
+        case "problems":
+            return await vsc.problems(**args)
         case "raw":
             return await vsc.exec_gdb(**args, tool_name="vsc_inspect(operation='raw')")
         case _:
@@ -1134,10 +1235,18 @@ _VSC_BREAKPOINT_SPECS = {
             "functionName": {"type": "string"},
             "condition": {"type": "string"},
             "hitCondition": {"type": "string"},
+            "logMessage": {
+                "type": "string",
+                "description": (
+                    "Makes it a logpoint: print this instead of stopping, with {expressions} "
+                    "filled in, e.g. 'len={len} state={s->state}'. Include some fixed text, which "
+                    "is how the printed lines are recognised and added to program_output."
+                ),
+            },
         },
     },
     "description": (
-        "Each entry is {file, line} or {functionName}, with an optional condition / hitCondition. "
+        "Each entry is {file, line} or {functionName}, with an optional condition / hitCondition / logMessage. "
         "For delete, an {id} from operation=list works too."
     ),
 }
@@ -1206,7 +1315,7 @@ VSCODE_TOOLS: list[Tool] = [
     ),
     _dispatch_tool(
         "vsc_inspect",
-        "Read-only: threads, stack, frame locals, expressions, captured program output, disassembly, memory, globals, plus a raw-GDB-command escape hatch.",
+        "Read-only: crash triage, threads, stack, frame locals, expressions, captured program output, disassembly, memory, globals, the user's open file and selection, build errors, plus a raw-GDB-command escape hatch.",
         VSC_INSPECT_OPS,
         with_session=False,
     ),

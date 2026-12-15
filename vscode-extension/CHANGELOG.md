@@ -2,6 +2,15 @@
 
 All notable changes to the Buddy Debugger Bridge extension are documented here.
 
+## 0.2.1
+
+- What logpoints print now reaches the agent as program output. It was dropped
+  because adapters send it to the Debug Console rather than as stdout.
+- The agent can ask what you are looking at (file, cursor, selection, unsaved
+  edits) and for the errors in the Problems panel.
+- A launch whose build fails is reported to the agent at once, with the failed
+  task, instead of when VS Code's "debug anyway?" dialog is answered.
+
 ## 0.2.0
 
 - Every process being debugged in the window is published, not only the one

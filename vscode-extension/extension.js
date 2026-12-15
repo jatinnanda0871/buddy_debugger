@@ -99,7 +99,35 @@ const UI_RESUME_COMMANDS = {
 const UI_DISPATCH_MS = 1500;
 
 /** What this bridge does, so the Python side can tell it from older ones. */
-const FEATURES = ['resumeTracking', 'uiResume', 'breakpointIds', 'multiSession'];
+const FEATURES = [
+  'resumeTracking',
+  'uiResume',
+  'breakpointIds',
+  'multiSession',
+  'logpointOutput',
+  'editorContext',
+];
+
+/** Ceilings on what one /editor or /problems answer carries. */
+const MAX_EDITOR_LINES = 200;
+const MAX_LINE_TEXT = 500;
+const MAX_SELECTION = 20 * 1024;
+const MAX_OPEN_FILES = 20;
+const MAX_PROBLEMS = 200;
+const MAX_PROBLEM_TEXT = 1000;
+
+/** Finished tasks to remember. */
+const MAX_TASKS = 50;
+
+/**
+ * How long a launch whose build failed may stay undecided before it is
+ * reported. VS Code asks the user whether to debug anyway, and startDebugging
+ * does not settle until they answer.
+ */
+const BUILD_FAILED_GRACE_MS = 3000;
+
+/** vscode.DiagnosticSeverity, by value. */
+const SEVERITIES = ['error', 'warning', 'info', 'hint'];
 
 /** @type {http.Server | null} */
 let server = null;
@@ -196,6 +224,36 @@ function appendProgramOutput(sessionId, text) {
   while (programOutputLen > MAX_OUTPUT && programOutput.length > 1) {
     programOutputLen -= programOutput.shift().text.length;
   }
+}
+
+/**
+ * A pattern for what a logpoint message prints: its fixed text, with anything
+ * where an {expression} stands. Null if it has no fixed text to go by.
+ */
+function logpointPattern(message) {
+  const fixed = message
+    .split(/(?<!\\)\{[^{}]*\}/)
+    .map((part) => part.replace(/\\([{}])/g, '$1'));
+  if (!fixed.some((part) => part.trim())) return null;
+  return new RegExp(fixed.map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*'));
+}
+
+/**
+ * The lines of debug-console text that logpoints printed. Adapters send those
+ * as 'console' output, mixed with their own chatter (module loads, command
+ * echoes), so they are told apart by the logpoints now set.
+ */
+function logpointLines(text) {
+  const patterns = vscode.debug.breakpoints
+    .filter((bp) => bp.enabled && bp.logMessage)
+    .map((bp) => logpointPattern(bp.logMessage))
+    .filter(Boolean);
+  if (!patterns.length) return '';
+  return text
+    .split(/\r?\n/)
+    .filter((line) => patterns.some((pattern) => pattern.test(line)))
+    .map((line) => `${line}\n`)
+    .join('');
 }
 
 /** Take the pending output of one session, or of all of them without an id. */
@@ -306,6 +364,9 @@ function trackerFactory() {
                 const category = body.category || 'console';
                 if (category === 'stdout' || category === 'stderr') {
                   appendProgramOutput(session.id, body.output);
+                } else if (category !== 'telemetry') {
+                  const logged = logpointLines(body.output);
+                  if (logged) appendProgramOutput(session.id, logged);
                 }
                 pushEvent('output', {
                   sessionId: session.id,
@@ -685,6 +746,172 @@ async function routeConfigs() {
   return { ok: true, workspaces };
 }
 
+// -- tasks --------------------------------------------------------------------
+
+/** Finished tasks, oldest first: {startedAt, name, source, exitCode}. */
+let finishedTasks = [];
+/** Running task executions, each with the number of the event that marked its start. */
+const runningTasks = new Map();
+
+function taskStarted(event) {
+  const { name } = event.execution.task || {};
+  runningTasks.set(event.execution, pushEvent('taskStarted', { name }).seq);
+}
+
+function taskEnded(event) {
+  const startedAt = runningTasks.get(event.execution);
+  runningTasks.delete(event.execution);
+  const task = event.execution.task || {};
+  const exitCode = typeof event.exitCode === 'number' ? event.exitCode : null;
+  pushEvent('taskEnded', { name: task.name, exitCode });
+  finishedTasks.push({ startedAt, name: task.name, source: task.source, exitCode });
+  if (finishedTasks.length > MAX_TASKS) finishedTasks.shift();
+}
+
+/** Tasks that both started and failed after event number `since`. */
+function failedTasksSince(since) {
+  return finishedTasks.filter((t) => t.startedAt > since && t.exitCode);
+}
+
+/**
+ * startDebugging, but a failed build is reported while VS Code's "debug
+ * anyway?" dialog is still open instead of when someone answers it.
+ */
+async function startDebugging(folder, target) {
+  const since = seq;
+  const before = new Set(sessions.keys());
+  const starting = Promise.resolve(vscode.debug.startDebugging(folder, target)).then((started) => ({
+    started,
+  }));
+  // With this setting VS Code starts the program regardless and asks nothing.
+  const asks =
+    vscode.workspace.getConfiguration('debug').get('onTaskErrors', 'prompt') !== 'debugAnyway';
+  let failedAt = null;
+  for (;;) {
+    const outcome = await Promise.race([
+      starting,
+      new Promise((resolve) => setTimeout(() => resolve(null), 200)),
+    ]);
+    if (outcome) return outcome.started;
+    const undecided =
+      asks &&
+      failedTasksSince(since).length > 0 &&
+      ![...runningTasks.values()].some((startedAt) => startedAt > since) &&
+      ![...sessions.keys()].some((id) => !before.has(id));
+    if (!undecided) {
+      failedAt = null;
+      continue;
+    }
+    if (failedAt === null) failedAt = Date.now();
+    if (Date.now() - failedAt < BUILD_FAILED_GRACE_MS) continue;
+    starting.catch((err) => log(`launch failed after its build did: ${err}`));
+    throw new Error(
+      'the build failed, so the program has not been started. VS Code may be ' +
+        'asking the user in a dialog whether to debug anyway'
+    );
+  }
+}
+
+// -- editor and problems --------------------------------------------------------
+
+function clip(text, limit) {
+  return text.length > limit ? `${text.slice(0, limit)}... (${text.length - limit} more)` : text;
+}
+
+/** A document's path, or its URI if it isn't a file (an unsaved buffer, a diff). */
+function nameOf(uri) {
+  return uri.scheme === 'untitled' || uri.scheme === 'git' ? uri.toString() : uri.fsPath;
+}
+
+/** The editor in use. Output panes count as editors to VS Code, but not here. */
+function currentEditor() {
+  const real = (editor) => editor && editor.document.uri.scheme !== 'output';
+  if (real(vscode.window.activeTextEditor)) return vscode.window.activeTextEditor;
+  return vscode.window.visibleTextEditors.find(real) || null;
+}
+
+async function routeEditor(query) {
+  const asked = Number(query.get('context'));
+  const around = query.has('context') && asked >= 0 ? Math.floor(asked) : 10;
+  const openFiles = vscode.workspace.textDocuments
+    .filter((doc) => !doc.isClosed && ['file', 'untitled', 'vscode-remote'].includes(doc.uri.scheme))
+    .slice(0, MAX_OPEN_FILES)
+    .map((doc) => ({ file: nameOf(doc.uri), unsaved: doc.isDirty }));
+  const editor = currentEditor();
+  if (!editor) return { ok: true, editor: null, openFiles };
+
+  const doc = editor.document;
+  const cursor = editor.selection.active;
+  const half = Math.min(around, MAX_EDITOR_LINES / 2);
+  const last = Math.min(doc.lineCount - 1, cursor.line + half);
+  const source = [];
+  // From the editor, not the disk: unsaved edits are what the user sees.
+  for (let i = Math.max(0, cursor.line - half); i <= last; i++) {
+    source.push({
+      line: i + 1,
+      current: i === cursor.line,
+      text: clip(doc.lineAt(i).text, MAX_LINE_TEXT),
+    });
+  }
+  const described = {
+    file: nameOf(doc.uri),
+    language: doc.languageId,
+    unsaved: doc.isDirty,
+    line: cursor.line + 1,
+    column: cursor.character + 1,
+    source,
+  };
+  if (!editor.selection.isEmpty) {
+    described.selection = {
+      startLine: editor.selection.start.line + 1,
+      endLine: editor.selection.end.line + 1,
+      text: clip(doc.getText(editor.selection), MAX_SELECTION),
+    };
+  }
+  return { ok: true, editor: described, openFiles };
+}
+
+/** True if `file` (absolute, workspace-relative, or just the end of a path) names `fsPath`. */
+function namesFile(fsPath, file) {
+  if (sameFile(fsPath, resolveFile(file))) return true;
+  const tail = path.sep + path.normalize(file);
+  return !path.isAbsolute(file) && fsPath.length > tail.length && sameFile(fsPath.slice(-tail.length), tail);
+}
+
+/** What the Problems panel lists: compiler errors a task's problemMatcher found, and the editor's own. */
+async function routeProblems(query) {
+  const wanted = query.get('severity') || 'error';
+  const worst = SEVERITIES.indexOf(wanted);
+  if (worst < 0) throw new Error(`severity must be one of ${SEVERITIES.join(', ')}`);
+  const file = query.get('file');
+
+  const counts = { error: 0, warning: 0, info: 0, hint: 0 };
+  const found = [];
+  for (const [uri, diagnostics] of vscode.languages.getDiagnostics()) {
+    if (file && !namesFile(uri.fsPath, file)) continue;
+    for (const d of diagnostics) {
+      counts[SEVERITIES[d.severity]] += 1;
+      if (d.severity <= worst) found.push({ uri, d });
+    }
+  }
+  found.sort((a, b) => a.d.severity - b.d.severity);
+  return {
+    ok: true,
+    counts,
+    matching: found.length,
+    problems: found.slice(0, MAX_PROBLEMS).map(({ uri, d }) => ({
+      file: nameOf(uri),
+      line: d.range.start.line + 1,
+      column: d.range.start.character + 1,
+      severity: SEVERITIES[d.severity],
+      message: clip(d.message, MAX_PROBLEM_TEXT),
+      source: d.source,
+      code: d.code && typeof d.code === 'object' ? d.code.value : d.code,
+    })),
+    tasks: finishedTasks,
+  };
+}
+
 async function routeLaunch(body) {
   const folders = vscode.workspace.workspaceFolders || [];
   if (folders.length === 0) throw new Error('No workspace folder is open');
@@ -704,7 +931,8 @@ async function routeLaunch(body) {
   }
 
   const before = new Set(sessions.keys());
-  const started = await vscode.debug.startDebugging(folder, target);
+  const since = seq;
+  const started = await startDebugging(folder, target);
   if (!started) {
     throw new Error(
       `VS Code refused to start ${JSON.stringify(target)}. Check the ` +
@@ -729,6 +957,7 @@ async function routeLaunch(body) {
     started: true,
     lastSeq: seq,
     session: created ? describeSession(created) : null,
+    failedTasks: failedTasksSince(since),
   };
 }
 
@@ -953,6 +1182,10 @@ async function dispatch(req, url, body) {
       return routeOutput(url.searchParams);
     case '/configs':
       return routeConfigs();
+    case '/editor':
+      return routeEditor(url.searchParams);
+    case '/problems':
+      return routeProblems(url.searchParams);
     case '/launch':
       return routeLaunch(body);
     case '/stop':
@@ -1133,6 +1366,9 @@ function activate(context) {
   context.subscriptions.push(
     vscode.debug.registerDebugAdapterTrackerFactory('*', trackerFactory())
   );
+
+  context.subscriptions.push(vscode.tasks.onDidStartTaskProcess(taskStarted));
+  context.subscriptions.push(vscode.tasks.onDidEndTaskProcess(taskEnded));
 
   context.subscriptions.push(
     vscode.debug.onDidStartDebugSession((session) => {

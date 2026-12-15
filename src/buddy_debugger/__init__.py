@@ -3,7 +3,7 @@
 from .session import CommandResult, GdbError, GdbSession, GdbStartupError, StopEvent
 from .tools import Debugger
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 __all__ = [
     "CommandResult",

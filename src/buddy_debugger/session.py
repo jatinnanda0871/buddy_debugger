@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import shutil
 import signal
 from collections import deque
@@ -36,6 +37,14 @@ MAX_MI_LINE = 64 * 1024 * 1024
 _STOP_HISTORY = 64
 #: How much of gdb's stderr to keep for diagnostics.
 STDERR_TAIL = 16 * 1024
+
+#: What gdb itself says about a stop or a thread. It can follow a dprintf's
+#: text with no MI record in between, and is not part of that text.
+_GDB_BANNER = re.compile(
+    r"^\n?(?:Program (?:received|terminated with) signal |Thread \d+ [^\n]*received signal "
+    r"|\[(?:New |Thread |Switching to |Inferior \d|Detaching |Attaching )).*\Z",
+    re.M | re.S,
+)
 
 #: Settings applied to every session.  `pagination off` is not optional: with
 #: it on, GDB blocks forever on "---Type <return> to continue---".
@@ -160,6 +169,15 @@ class GdbSession:
         self._program_output: deque[bytes] = deque()
         self._program_output_len = 0
         self._program_output_limit = program_output_limit
+
+        # What dprintf breakpoints printed. gdb writes it to its own console,
+        # between stops, where the next command would throw it away.
+        self._dprintf_output: deque[str] = deque()
+        self._dprintf_output_len = 0
+        #: Hit count of each dprintf, by breakpoint number.
+        self._dprintf_times: dict[str, int] = {}
+        #: True from a dprintf hit until the next MI record that isn't its text.
+        self._dprintf_printing = False
 
         # Session bookkeeping surfaced to the caller.
         self.binary: str | None = None
@@ -312,6 +330,13 @@ class GdbSession:
         # The tty turns every "\n" into "\r\n"; that is an artefact of how we
         # capture the output, not something the program wrote.
         return data.decode("utf-8", "replace").replace("\r\n", "\n")
+
+    def read_dprintf_output(self) -> str:
+        """Take what dprintf breakpoints printed since the last call."""
+        text = "".join(_GDB_BANNER.sub("", hit) for hit in self._dprintf_output)
+        self._dprintf_output.clear()
+        self._dprintf_output_len = 0
+        return text
 
     async def close(self, *, kill: bool = True, timeout: float = 5.0) -> None:
         """Shut down. When attached to a live process, `kill=False` detaches."""
@@ -473,6 +498,18 @@ class GdbSession:
             self._ready.set()
             return
 
+        if kind == mi.CONSOLE and self._dprintf_printing:
+            text = record.text or ""
+            self._dprintf_output[-1] += text
+            self._dprintf_output_len += len(text)
+            while (
+                self._dprintf_output_len > self._program_output_limit
+                and len(self._dprintf_output) > 1
+            ):
+                self._dprintf_output_len -= len(self._dprintf_output.popleft())
+            return
+        self._dprintf_printing = False
+
         if kind in mi.STREAM_KINDS:
             self._stream.append(record)
             if kind == mi.TARGET and record.text:
@@ -521,7 +558,22 @@ class GdbSession:
             elif record.message == "thread-group-exited":
                 self.running = False
                 self.inferior_pid = None
+            elif record.message == "breakpoint-modified":
+                self._note_dprintf_hit(record.payload.get("bkpt"))
             return
+
+    def _note_dprintf_hit(self, bkpt: Any) -> None:
+        """gdb announces a dprintf hit by its new hit count, then prints its text."""
+        if not isinstance(bkpt, dict) or bkpt.get("type") != "dprintf":
+            return
+        number, times = str(bkpt.get("number")), str(bkpt.get("times"))
+        if not times.isdigit():
+            return
+        hit = int(times) > self._dprintf_times.get(number, 0)
+        self._dprintf_times[number] = int(times)
+        if hit:
+            self._dprintf_output.append("")
+            self._dprintf_printing = True
 
     def _peek_console(self) -> str:
         return "".join(r.text or "" for r in self._stream if r.kind == mi.CONSOLE)
@@ -600,6 +652,7 @@ class GdbSession:
             fut: asyncio.Future[MIRecord] = loop.create_future()
             self._pending[token] = fut
             self._stream.clear()
+            self._dprintf_printing = False  # console text from here on answers this command
             try:
                 await self._raw_write(f"{token}{command}")
                 record = await asyncio.wait_for(

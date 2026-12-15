@@ -162,3 +162,14 @@ def test_breakpoint_table():
 def test_truncated_line_returns_none_not_raise():
     assert parse_line('^done,bkpt={number="1"') is None
     assert parse_line('~"unterminated') is None
+
+
+def test_breakpoint_script_written_as_a_tuple_of_bare_strings():
+    """gdb's MI3 writes a dprintf's or `commands` script as {"..."}, against its own grammar."""
+    record = parse_line(
+        '=breakpoint-modified,bkpt={number="2",type="dprintf",times="1",'
+        'script={"printf \\"i=%d\\\\n\\", i","silent"},line="12"}'
+    )
+    assert record is not None
+    assert record.payload["bkpt"]["script"] == ['printf "i=%d\\n", i', "silent"]
+    assert record.payload["bkpt"]["line"] == "12"
