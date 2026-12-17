@@ -335,12 +335,18 @@ class GdbSession:
     async def _teardown_process(self) -> None:
         proc, self.proc = self.proc, None
         if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
+            try:
                 proc.terminate()
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # gdb running as another user (under sudo); it exits on EOF.
+                if proc.stdin is not None:
+                    proc.stdin.close()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=3)
             except asyncio.TimeoutError:
-                with contextlib.suppress(ProcessLookupError):
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     proc.kill()
         if self._reader_task is not None:
             self._reader_task.cancel()

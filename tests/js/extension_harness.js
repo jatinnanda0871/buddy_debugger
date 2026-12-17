@@ -26,6 +26,7 @@ const REPO = path.resolve(__dirname, '..', '..');
 
 const adapter = {
   calls: [],
+  sessions: [],
   customRequest(command, args) {
     adapter.calls.push(command);
     switch (command) {
@@ -66,16 +67,18 @@ const adapter = {
 // commands alike -- passes through the debug adapter tracker, as it does in
 // VS Code; `wire` does the same here.
 const wire = {
-  tracker: null,
+  trackers: {},
   seq: 1000,
-  send(command, args) {
+  send(sessionId, command, args) {
     const requestSeq = ++wire.seq;
-    if (wire.tracker && wire.tracker.onWillReceiveMessage) {
-      wire.tracker.onWillReceiveMessage({ type: 'request', seq: requestSeq, command, arguments: args });
+    const tracker = wire.trackers[sessionId];
+    adapter.sessions.push(sessionId);
+    if (tracker && tracker.onWillReceiveMessage) {
+      tracker.onWillReceiveMessage({ type: 'request', seq: requestSeq, command, arguments: args });
     }
     const answer = (success, body, message) => {
-      if (wire.tracker) {
-        wire.tracker.onDidSendMessage({
+      if (tracker) {
+        tracker.onDidSendMessage({
           type: 'response', request_seq: requestSeq, command, success, body, message,
         });
       }
@@ -99,7 +102,18 @@ const session = {
   name: 'Debug',
   type: 'cppdbg',
   workspaceFolder: null,
-  customRequest: (command, args) => wire.send(command, args),
+  customRequest: (command, args) => wire.send('session-1', command, args),
+};
+
+// A second process, started by the first case with `startSecond`. It is never
+// the one selected in VS Code's debug toolbar.
+const second = {
+  id: 'session-2',
+  name: 'Server',
+  type: 'cppdbg',
+  workspaceFolder: null,
+  configuration: { program: '/bin/server', env: { SECRET: 'x' } },
+  customRequest: (command, args) => wire.send('session-2', command, args),
 };
 
 // VS Code's own Continue / Step buttons, as commands. `ui.mode` scripts them:
@@ -111,7 +125,7 @@ const UI_COMMANDS = {
   'workbench.action.debug.stepInto': 'stepIn',
   'workbench.action.debug.stepOut': 'stepOut',
 };
-const ui = { mode: 'normal', executed: [], focusedThread: 1 };
+const ui = { mode: 'normal', executed: [], args: [], focusedThread: 1 };
 
 // -- the stand-in vscode module -------------------------------------------------
 
@@ -157,13 +171,19 @@ const vscode = {
   },
   commands: {
     registerCommand: () => disposable,
-    executeCommand(command) {
+    executeCommand(command, ...args) {
       ui.executed.push(command);
+      ui.args.push(args);
       if (ui.mode === 'throws') return Promise.reject(new Error('command failed'));
       if (ui.mode === 'inert') return Promise.resolve();
       const dap = UI_COMMANDS[command];
       if (!dap) return Promise.resolve();
-      return wire.send(dap, { threadId: ui.focusedThread }).catch(() => undefined);
+      // Like VS Code: the second argument names a session and thread; without
+      // one the command acts on what is focused.
+      const target = args[1];
+      const sessionId = target ? target.sessionId : session.id;
+      const threadId = target ? Number(target.threadId.split(':').pop()) : ui.focusedThread;
+      return wire.send(sessionId, dap, { threadId }).catch(() => undefined);
     },
   },
   workspace: {
@@ -254,10 +274,32 @@ async function main() {
   // A session starts, and its adapter answers `initialize` as cppdbg might.
   for (const cb of handlers.started) cb(session);
   const tracker = handlers.trackerFactory.createDebugAdapterTracker(session);
-  wire.tracker = tracker;
+  wire.trackers[session.id] = tracker;
 
   const results = {};
   for (const testCase of cases) {
+    if (testCase.startSecond) {
+      for (const cb of handlers.started) cb(second);
+      wire.trackers[second.id] = handlers.trackerFactory.createDebugAdapterTracker(second);
+    }
+    if (testCase.restartSecondStopping) {
+      // Restart reuses the session id, and VS Code announces a session only
+      // once its launch is answered -- here, after the first breakpoint hit.
+      for (const cb of handlers.terminated) cb(second);
+      wire.trackers[second.id] = handlers.trackerFactory.createDebugAdapterTracker(second);
+      wire.trackers[second.id].onDidSendMessage({
+        type: 'event', event: 'stopped', body: { reason: 'breakpoint', threadId: 1 },
+      });
+      for (const cb of handlers.started) cb(second);
+    }
+    if (testCase.uiListsThreadsLater) {
+      setTimeout(() => wire.send(testCase.uiListsThreadsLater, 'threads', {}), 300);
+    }
+    vscode.debug.activeDebugSession = testCase.secondStillActive ? second : session;
+    if (testCase.endSecond) for (const cb of handlers.terminated) cb(second);
+    for (const message of testCase.secondMessages || []) wire.trackers[second.id].onDidSendMessage(message);
+    // VS Code listing a session's threads, as it does after every stop.
+    if (testCase.uiListsThreadsOf) await wire.send(testCase.uiListsThreadsOf, 'threads', {});
     for (const message of testCase.adapterMessages || []) tracker.onDidSendMessage(message);
     // Raw tracker traffic, in order: {will: msg} goes to the adapter, {did: msg} comes back.
     for (const step of testCase.trackerTraffic || []) {
@@ -266,6 +308,7 @@ async function main() {
     }
     ui.mode = testCase.uiMode || 'normal';
     ui.executed = [];
+    ui.args = [];
     adapter.refuseResume = !!testCase.refuseResume;
     vscode.debug.activeStackItem = testCase.focusedThread
       ? { session, threadId: testCase.focusedThread }
@@ -278,9 +321,12 @@ async function main() {
       }
     }
     adapter.calls = [];
+    adapter.sessions = [];
     const outcome = await send(endpoint, testCase);
     outcome.adapterCalls = adapter.calls.slice();
+    outcome.adapterSessions = adapter.sessions.slice();
     outcome.uiCommands = ui.executed.slice();
+    outcome.uiArgs = ui.args.slice();
     if (testCase.then) outcome.then = await send(endpoint, testCase.then);
     results[testCase.name] = outcome;
   }

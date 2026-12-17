@@ -384,7 +384,7 @@ JUNK_EVENTS = {
 
 @pytest.mark.parametrize("label", list(JUNK_EVENTS))
 async def test_junk_events_do_not_break_waiting_for_a_stop(bridge, label):
-    stopped_session(bridge)
+    bridge.add_session()  # running: waiting on a stopped one returns at once
     bridge.extra_events.append(JUNK_EVENTS[label])
     debugger = VSCodeDebugger(hex_output=False)
     started = time.monotonic()

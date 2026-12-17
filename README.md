@@ -79,7 +79,7 @@ The `gdb_*` tools need `gdb` on `PATH` (or `GDB_PATH`); the `vsc_*` tools don't.
 ```bash
 git clone https://github.com/jatinnanda0871/buddy_debugger.git && cd buddy_debugger
 pip install -e '.[dev]'                                                 # server + test deps
-cp -r vscode-extension ~/.vscode/extensions/tisec.buddy-debugger-bridge-0.1.0
+cp -r vscode-extension ~/.vscode/extensions/tisec.buddy-debugger-bridge-0.2.0
 ```
 
 On a Remote-SSH or Dev Containers host, copy the extension into
@@ -186,7 +186,7 @@ backends use the same names and arguments on both.
 | `gdb_exec` | `run`, `continue`, `interrupt`, `wait_stop`, `step`, `next`, `finish`, `stepi`, `nexti`, `until`, `return`, `reverse-{continue,step,next,finish}` |
 | `gdb_breakpoint` | `set`, `watch`, `list`, `delete`, `enable`, `disable`, `modify` |
 | `gdb_inspect` | `backtrace`, `frame`, `eval`, `threads`, `select_thread`, `registers`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `source`, `program_output`, `raw` |
-| `vsc_session` | `status` (call this first), `configs`, `launch`, `terminate` |
+| `vsc_session` | `status` (call this first), `select`, `configs`, `launch`, `terminate` |
 | `vsc_exec` | `continue`, `next`, `step`, `finish`, `pause`, `wait_stop` |
 | `vsc_breakpoint` | `list`, `set`, `delete`, `clear` |
 | `vsc_inspect` | `backtrace`, `frame`, `eval`, `threads`, `memory`, `write_memory`, `set_var`, `globals`, `disassemble`, `program_output`, `raw` |
@@ -203,6 +203,15 @@ Behaviour worth knowing:
   through VS Code's own Continue/Step command where it can, so the editor
   shows the program running rather than still paused. `pause` on a program
   that is already stopped returns at once.
+- **Several processes in VS Code.** `vsc_session` `status` lists every process
+  being debugged in the window, not only the one selected in the debug toolbar.
+  The agent switches with `vsc_session(operation="select", session=<id, pid or
+  name>)`; omit `session` to follow VS Code's selection again. Your own
+  selection in VS Code doesn't change. Launching a process next to others
+  selects the new one. Waits, output and `terminate` apply to the selected
+  process; if another one stops meanwhile, the result says so under
+  `other_sessions_stopped`. Breakpoints are shared by all processes, as in
+  VS Code.
 - **Deleting VS Code breakpoints** matches the ones VS Code already holds,
   by file and line, function name, or an `id` from `list`. It reports any that
   matched nothing. Setting a breakpoint on a line that already has one
@@ -244,8 +253,8 @@ coexist.
 
 **HTTP routes** (each needs `Authorization: Bearer <token>`): `GET /status`,
 `POST /request` (any DAP request), `GET /events?since=N&wait=S` (long-poll for
-stops), `GET /output`, `GET /configs`, `POST /launch`, `POST /stop`, and
-`GET`/`POST /breakpoints`.
+stops), `GET /output?sessionId=ID`, `GET /configs`, `POST /launch`,
+`POST /stop`, and `GET`/`POST /breakpoints`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -280,6 +289,49 @@ issues a new token) **/ Copy Endpoint Info**.
 
 Anyone who can call these tools can read the target's memory and run commands
 as your user. Scope it accordingly.
+
+## Programs run with sudo or in Docker
+
+The `vsc_*` tools work on anything VS Code itself is debugging, so there it's
+enough that VS Code can debug the program. The `gdb_*` tools start their own
+gdb, which needs permission to trace the program.
+
+**Run with sudo.** A normal user can't trace a root process, whatever
+`ptrace_scope` says. Either:
+
+- Let gdbserver run as root, then connect to it. Attach to the program itself,
+  not to the `sudo` process that started it:
+
+  ```bash
+  sudo gdbserver --attach localhost:1234 <pid>     # or: sudo gdbserver localhost:1234 ./app
+  ```
+
+  `gdb_session(operation="connect", target="localhost:1234", binary="./app")`
+
+- Or run gdb itself as root, through a small script. Set `GDB_PATH` to it for
+  the `gdb_*` tools, or `miDebuggerPath` in launch.json for VS Code:
+
+  ```sh
+  #!/bin/sh
+  exec sudo -n /usr/bin/gdb "$@"
+  ```
+
+  There is nowhere to type a password, so sudoers must allow it without one
+  (`you ALL=(root) NOPASSWD: /usr/bin/gdb`). gdb can run any command, so that
+  gives your user, and the agent, full root access.
+
+**In Docker.** Start the container with `--cap-add=SYS_PTRACE`. Then either:
+
+- Install this server and gdb inside the container, and have your MCP client
+  start it there: `docker exec -i <container> buddy-debugger`. With VS Code Dev
+  Containers, run the installer in the container, so that the extension is
+  there too.
+- Or publish a port (`-p 127.0.0.1:1234:1234`), run `gdbserver :1234 ./app` in
+  the container, and `connect` to `localhost:1234` from the host.
+
+Don't point `GDB_PATH` at a `docker exec ... gdb` script: process ids inside
+the container mean something else on the host, so an interrupt could hit the
+wrong process.
 
 ## Linux gotchas
 
