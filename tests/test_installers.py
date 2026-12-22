@@ -89,5 +89,6 @@ def test_every_version_number_agrees():
     extension = json.loads((root / "vscode-extension" / "package.json").read_text("utf-8"))
     assert extension["version"] == version
     assert f'\nversion = "{version}"\n' in (root / "pyproject.toml").read_text("utf-8")
-    assert f"buddy-debugger-bridge-{version}" in (root / "README.md").read_text("utf-8")
+    assert f"buddy-debugger-bridge-{version}" in (root / "docs" / "install.md").read_text("utf-8")
     assert f"## {version}\n" in (root / "vscode-extension" / "CHANGELOG.md").read_text("utf-8")
+    assert f"\n## {version}" in (root / "CHANGELOG.md").read_text("utf-8")

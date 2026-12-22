@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
+import tempfile
 
 import pytest
 
@@ -411,8 +413,10 @@ async def test_client_speaks_http_over_a_unix_socket(tmp_path, monkeypatch):
     os.makedirs(vscode_bridge.BRIDGE_DIR, exist_ok=True)
 
     fake = FakeBridge()
-    # Keep the path short: sun_path is capped near 108 bytes.
-    await fake.start_unix(str(tmp_path / "b.sock"))
+    # Socket paths are capped at 104 bytes on macOS (108 on Linux), and
+    # tmp_path there lives under a long /var/folders/... path, so use /tmp.
+    short_dir = tempfile.mkdtemp(prefix="bd-", dir="/tmp")
+    await fake.start_unix(os.path.join(short_dir, "b.sock"))
     try:
         with open(
             os.path.join(vscode_bridge.BRIDGE_DIR, f"{os.getpid()}.json"), "w"
@@ -438,6 +442,7 @@ async def test_client_speaks_http_over_a_unix_socket(tmp_path, monkeypatch):
         assert bt["frames"][0]["name"] == "parse_header"
     finally:
         await fake.stop()
+        shutil.rmtree(short_dir, ignore_errors=True)
 
 
 # -- hex output parity with the gdb_* backend ---------------------------------

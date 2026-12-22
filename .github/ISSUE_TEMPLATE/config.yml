@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting guide
+    url: https://github.com/jatinnanda0871/buddy_debugger/blob/main/docs/troubleshooting.md
+    about: Common setup problems with sudo, Docker, ptrace, core dumps and missing symbols.
+  - name: Report a security vulnerability
+    url: https://github.com/jatinnanda0871/buddy_debugger/security/advisories/new
+    about: Please report vulnerabilities privately, not as an issue.

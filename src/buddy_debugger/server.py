@@ -867,7 +867,7 @@ TOOLS: list[Tool] = [
     ),
     _dispatch_tool(
         "gdb_inspect",
-        "Read-only: crash triage, stack, locals, expressions, threads, registers, memory, globals, disassembly, source, captured program output, plus a raw-GDB-command escape hatch.",
+        "Examine the program: crash triage, stack, locals, expressions, threads, registers, memory, globals, disassembly, source and captured program output. write_memory and set_var change the program and need allow_writes=true; raw runs any gdb command, including shell.",
         GDB_INSPECT_OPS,
     ),
 ]
@@ -1315,7 +1315,7 @@ VSCODE_TOOLS: list[Tool] = [
     ),
     _dispatch_tool(
         "vsc_inspect",
-        "Read-only: crash triage, threads, stack, frame locals, expressions, captured program output, disassembly, memory, globals, the user's open file and selection, build errors, plus a raw-GDB-command escape hatch.",
+        "Examine the program: crash triage, threads, stack, frame locals, expressions, captured program output, disassembly, memory, globals, the user's open file and selection, and build errors. write_memory and set_var change the program and need allow_writes=true; raw runs any gdb command under cppdbg, including shell.",
         VSC_INSPECT_OPS,
         with_session=False,
     ),

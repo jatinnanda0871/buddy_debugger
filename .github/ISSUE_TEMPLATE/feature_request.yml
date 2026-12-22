@@ -1,0 +1,16 @@
+name: Feature request
+description: Something the agent should be able to do while debugging.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you're trying to debug
+      description: The situation, and what the agent can't do or does slowly today.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: The operation or behaviour you have in mind, and which backend (VS Code, standalone gdb, or both).

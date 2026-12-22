@@ -279,3 +279,15 @@ def test_pop_operation_returns_and_removes_it():
 def test_pop_operation_missing_or_empty_raises_valueerror(args):
     with pytest.raises(ValueError, match="operation"):
         _pop_operation("gdb_session", dict(args))
+
+
+#: Operations that change the debugged program or run arbitrary commands.
+WRITING_OPERATIONS = {"write_memory", "set_var", "raw"}
+
+
+@pytest.mark.parametrize("tool", ALL_TOOLS, ids=lambda t: t.name)
+def test_a_tool_that_can_write_does_not_call_itself_read_only(tool):
+    """Clients and users decide what to auto-approve from these descriptions."""
+    writes = WRITING_OPERATIONS & set(TOOL_OPS[tool.name])
+    if writes:
+        assert "read-only" not in tool.description.lower(), (tool.name, sorted(writes))

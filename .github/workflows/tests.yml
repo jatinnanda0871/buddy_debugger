@@ -12,7 +12,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # macOS covers the Unix-socket bridge transport with BSD limits and
+        # tooling. There is no live-gdb job for it: macos-latest is Apple
+        # Silicon, which GDB does not support.
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.10", "3.12"]
     runs-on: ${{ matrix.os }}
     steps:

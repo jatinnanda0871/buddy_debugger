@@ -1,0 +1,42 @@
+name: Bug report
+description: Something doesn't work as documented.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you or the agent did, what you expected, and what happened instead. Include the tool call and its result if you have them.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce
+      description: The smallest program and steps that show the problem.
+  - type: dropdown
+    id: backend
+    attributes:
+      label: Tools involved
+      options:
+        - "vsc_* (VS Code debug session)"
+        - "gdb_* (standalone gdb)"
+        - Installer or setup
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: check
+    attributes:
+      label: Output of `buddy-debugger --check`
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Operating system, gdb version, VS Code version and debug extension (for example cppdbg), and your MCP client.
+      placeholder: Ubuntu 24.04, gdb 15.1, VS Code 1.96 with cppdbg, Claude Code
+    validations:
+      required: true

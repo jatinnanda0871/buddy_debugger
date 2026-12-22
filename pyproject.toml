@@ -5,7 +5,21 @@ build-backend = "hatchling.build"
 [project]
 name = "buddy-debugger"
 version = "0.2.1"
-description = "Drive GDB from an AI agent over GDB/MI, via MCP or as a plain library."
+description = "MCP server that lets an AI agents drive C and C++ program debugging: your live VS Code debug session, or a standalone GDB for core dumps, remote and embedded targets."
+keywords = ["mcp", "model context protocol", "gdb", "debugger", "vscode", "c++", "ai agent", "core dump", "embedded"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Debuggers",
+]
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "Jatin Nanda" }]
@@ -24,6 +38,8 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 Homepage = "https://github.com/jatinnanda0871/buddy_debugger"
 Repository = "https://github.com/jatinnanda0871/buddy_debugger"
 Issues = "https://github.com/jatinnanda0871/buddy_debugger/issues"
+Documentation = "https://github.com/jatinnanda0871/buddy_debugger/tree/main/docs"
+Changelog = "https://github.com/jatinnanda0871/buddy_debugger/blob/main/CHANGELOG.md"
 
 [project.scripts]
 buddy-debugger = "buddy_debugger.server:main"
